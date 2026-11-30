@@ -1,0 +1,97 @@
+# ScreenAtlas — Project Plan
+
+A local-first design-reference library for your own screenshots and metadata, exposed to AI agents through MCP and guided by reusable skills. The project is inspired by the workflow of searchable interface-reference products; it will use only data you own or are authorized to use.
+
+## Goals
+
+- Keep screenshot files, metadata, and search index on the user's machine by default.
+- Make UI references easy to catalog, search, inspect, and compare.
+- Expose the library through a small, well-described MCP server.
+- Provide skills that guide agents through reference discovery, pattern analysis, and evidence-based design critique.
+- Make setup and backups understandable; never silently upload private screenshots.
+
+## Non-goals for the first release
+
+- A hosted multi-user service or commercial screenshot catalog.
+- Scraping third-party design libraries or bypassing access controls.
+- Automatic UI generation or pixel-perfect Figma export.
+- Requiring a cloud account or paid API for core local search.
+
+## Proposed architecture
+
+1. **Local library** — user-selected root directory containing original images and a SQLite catalog. Keep binaries out of Git by default.
+2. **Ingestion** — import images from a folder; capture dimensions, file type, hash, and optional user-entered app/platform/screen/flow/tags/notes/source URL. Never infer sensitive metadata without user review.
+3. **Search** — first ship SQLite full-text search plus filters and deterministic ranking. Add optional local visual embeddings later behind a pluggable interface.
+4. **MCP server** — Python server using stdio transport, with tools such as `search_screens`, `get_screen`, `list_apps`, `list_flows`, and `compare_screens`. Return metadata and local file paths; do not copy or expose image bytes unnecessarily.
+5. **Agent skills** — portable skill instructions for searching, inspecting, citing selected references, and synthesizing patterns without claiming a screenshot proves more than it shows.
+6. **Hermes integration** — document the local MCP config; do not modify a user's Hermes configuration automatically.
+
+## Milestones
+
+### 0. Project foundation
+- [x] Create public repository and local project directory.
+- [x] Document scope, architecture, milestones, privacy, and acceptance criteria.
+- [ ] Choose packaging and supported Python version; add `pyproject.toml`.
+- [ ] Add license, contribution guide, and issue templates.
+
+### 1. Catalog and ingestion
+- [ ] Define SQLite schema and migrations for screenshots, apps, flows, tags, and provenance.
+- [ ] Implement safe directory import with supported image formats, duplicate detection by SHA-256, and clear errors.
+- [ ] Implement metadata editing and deletion without deleting originals by default.
+- [ ] Add CLI commands for initialize, import, list, show, tag, and search.
+- [ ] Test paths with spaces, duplicate files, corrupt images, and large folders.
+
+### 2. Search and preview
+- [ ] Implement FTS search across user-provided metadata and notes.
+- [ ] Add filters for app, platform, flow, tags, and dimensions.
+- [ ] Return stable result ordering and explain why each result matched.
+- [ ] Add optional local visual similarity as a separately installable feature only after baseline benchmarks.
+
+### 3. MCP server
+- [ ] Implement stdio MCP server and JSON-schema tool definitions.
+- [ ] Add read-only tools first: search, get details, list facets, compare metadata.
+- [ ] Validate all requested IDs and paths against the configured library root.
+- [ ] Avoid arbitrary filesystem access; make write operations opt-in and narrowly scoped.
+- [ ] Add tool-level tests and a documented Hermes configuration example.
+
+### 4. Skills and workflows
+- [ ] Create skills for reference search, pattern comparison, and design critique.
+- [ ] Require agents to cite local reference IDs/metadata in conclusions.
+- [ ] Include guidance to distinguish observed evidence from inference and avoid copying a screen wholesale.
+- [ ] Test skills with representative queries and a small synthetic fixture set.
+
+### 5. Usability and release
+- [ ] Add setup wizard or clear install steps and sample library.
+- [ ] Add backup/export and restore checks.
+- [ ] Add privacy/security review, dependency audit, and cross-platform CI.
+- [ ] Publish a v0.1 release with limitations, data format, and migration policy.
+
+## Initial acceptance criteria
+
+- A user can initialize a library and import a folder of screenshots without uploading them.
+- Search finds expected screenshots by app, tags, flow, and notes, with deterministic results.
+- MCP client can discover and call the read-only tools over stdio.
+- Every returned screenshot is identified by a stable ID and its path is constrained to the configured library.
+- Tests cover duplicate detection, invalid files, path traversal attempts, and empty libraries.
+- Documentation explains exactly what remains local and what (if anything) leaves the machine.
+
+## Privacy and safety principles
+
+- Local-first; no telemetry or network calls in core functionality.
+- No screenshots or personal metadata committed to the public repository.
+- `.gitignore` excludes local databases, imported image collections, caches, and secrets.
+- Treat source URLs and notes as user data; do not publish them by default.
+- MCP tools should be read-only by default and expose only the configured library.
+- Any future remote inference or sync must be explicit, documented, and opt-in.
+
+## Open decisions
+
+- Python version floor and packaging tool.
+- Whether the first UI is CLI-only or includes a local browser gallery.
+- Whether visual embeddings run via a local model, remain an optional plugin, or are deferred.
+- Which metadata fields are required versus optional.
+- License choice for code and separate policy for user-contributed sample data.
+
+## Suggested first implementation slice
+
+Build the SQLite schema, safe image-folder importer, CLI search, and tests before adding MCP. Then wrap the stable read-only search APIs as MCP tools. This keeps the MCP layer thin and makes core behavior useful without an agent.
