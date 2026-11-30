@@ -3,8 +3,6 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-import threading
-import time
 
 from .importer import import_png, import_png_folder
 from .library import init_catalog, migrate_catalog
@@ -70,15 +68,21 @@ def parent_is_alive(pid):
     return True
 
 
-def exit_when_parent_gone(parent_pid, interval=1.0):
-    """Stop a desktop-started bridge once the app that owns it has exited."""
-    def watch():
-        while True:
-            time.sleep(interval)
-            if not parent_is_alive(parent_pid):
-                os._exit(0)
+def exit_when_parent_gone(server, parent_pid):
+    """Stop a desktop-started bridge once the app that owns it has exited.
 
-    threading.Thread(target=watch, name="parent-watchdog", daemon=True).start()
+    The check runs from the server's own request loop rather than a background
+    thread, so a probe that cannot run leaves the bridge serving instead of
+    looking healthy while its owner is gone.
+    """
+    if not parent_is_alive(parent_pid):
+        os._exit(0)
+
+    def check():
+        if not parent_is_alive(parent_pid):
+            os._exit(0)
+
+    server.service_actions = check
 
 
 def main():
@@ -227,7 +231,7 @@ def main():
             root = args.root if args.root is not None else selected_library()
             server = capture_server(root, args.port)
             if args.parent_pid is not None:
-                exit_when_parent_gone(args.parent_pid)
+                exit_when_parent_gone(server, args.parent_pid)
             host, port = server.server_address[:2]
             print(f"Capture bridge for {root} at http://{host}:{port}/ (loopback only; press Ctrl+C to stop)")
             print("Pairing token (valid for this run): " + server.token)

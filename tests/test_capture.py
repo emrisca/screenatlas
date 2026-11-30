@@ -400,7 +400,7 @@ class CaptureTests(unittest.TestCase):
         # A live parent keeps the bridge up; killing the parent must end it.
         parent = self.start_sleeper()
         process = subprocess.Popen(
-            [sys.executable, "-B", "-m", "screenatlas", "capture", str(self.root),
+            [sys.executable, "-u", "-B", "-m", "screenatlas", "capture", str(self.root),
              "--port", "0", "--parent-pid", str(parent.pid)],
             cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
