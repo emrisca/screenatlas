@@ -414,7 +414,17 @@ class CaptureTests(unittest.TestCase):
         self.assertIsNone(process.poll(), "bridge exited while its parent was still alive")
         parent.kill()
         parent.wait()
-        self.assertEqual(process.wait(timeout=15), 0)
+        try:
+            code = process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            out, err = process.communicate()
+            self.fail(
+                f"bridge outlived reaped parent {parent.pid} "
+                f"(probe says alive={cli.parent_is_alive(parent.pid)}); "
+                f"stdout={out!r} stderr={err!r}"
+            )
+        self.assertEqual(code, 0)
 
     def test_only_loopback_hosts_are_served(self):
         for path in ("/capture/pair", "/capture/health"):

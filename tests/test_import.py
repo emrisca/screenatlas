@@ -278,14 +278,15 @@ class ImportTests(unittest.TestCase):
         publication_method = "rename" if importer.os.name == "nt" else "hardlink_to"
         real_publish = getattr(Path, publication_method)
 
-        def winner_appears_before_publish(path, destination):
-            # Path.hardlink_to is called as target.hardlink_to(staged), so ``path``
-            # is the destination being published and ``destination`` is the staged
-            # file. Simulate another writer occupying the destination first.
-            if Path(path) == target:
+        def winner_appears_before_publish(*arguments):
+            # ``staged.rename(target)`` takes the destination second; on POSIX
+            # ``target.hardlink_to(staged)`` is called as the bound form
+            # ``target.hardlink_to(staged)`` whose first argument is the target.
+            occupied = arguments[1] if importer.os.name == "nt" else arguments[0]
+            if Path(occupied) == target:
                 target.write_bytes(winner)
-                raise FileExistsError(path)
-            return real_publish(path, destination)
+                raise FileExistsError(occupied)
+            return real_publish(*arguments)
 
         with patch.object(Path, publication_method, winner_appears_before_publish):
             with self.assertRaisesRegex(ValueError, "already occupied"):
