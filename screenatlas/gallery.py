@@ -4,7 +4,7 @@ The server uses only the Python standard library, binds to 127.0.0.1, validates
 the Host header, and reads images only through the library's managed
 ``screens/<sha256>.png`` naming convention.
 """
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 from .browse import filter_screenshots, full_text_search, read_screenshots
 from .importer import import_png_folder
 from .library import require_catalog
-from .loopback import host_allowed
+from .loopback import LoopbackHTTPServer, host_allowed
 from .metadata import (delete_screenshot, edit_metadata, find_duplicate_groups,
                        remove_duplicates)
 from .similarity import _managed_image
@@ -682,7 +682,7 @@ def http_server(root, port=DEFAULT_PORT):
         raise ValueError("port must be between 0 and 65535")
     root = Path(os.path.abspath(root))
     require_catalog(root)
-    server = ThreadingHTTPServer((LOOPBACK, port), GalleryHandler)
+    server = LoopbackHTTPServer((LOOPBACK, port), GalleryHandler)
     server.daemon_threads = True
     server.root = root
     return server

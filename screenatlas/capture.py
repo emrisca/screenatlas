@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 import base64
 import binascii
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import hmac
 import json
 import os
@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 
 from .importer import PNG_SIGNATURE, _import_png_data, _open_writable_catalog, _read_png
 from .library import _validate_database, require_catalog
-from .loopback import host_allowed
+from .loopback import LoopbackHTTPServer, host_allowed
 
 
 LOOPBACK = "127.0.0.1"
@@ -494,7 +494,7 @@ def capture_server(root, port=DEFAULT_PORT):
         raise ValueError("port must be between 0 and 65535")
     root = Path(os.path.abspath(root))
     require_catalog(root)
-    server = ThreadingHTTPServer((LOOPBACK, port), CaptureHandler)
+    server = LoopbackHTTPServer((LOOPBACK, port), CaptureHandler)
     server.daemon_threads = True
     server.root = root
     server.token = secrets.token_urlsafe(32)

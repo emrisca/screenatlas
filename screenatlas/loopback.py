@@ -1,9 +1,27 @@
-"""Host-header validation shared by ScreenAtlas's loopback HTTP servers.
+"""Shared helpers for ScreenAtlas's loopback HTTP servers.
 
 Local servers bind to 127.0.0.1, but a remote page can still reach them through
 DNS rebinding. Requiring a loopback ``Host`` header for the exact bound port
 rejects those requests.
 """
+import socketserver
+from http.server import ThreadingHTTPServer
+
+
+class LoopbackHTTPServer(ThreadingHTTPServer):
+    """A loopback-only server that never resolves its own name.
+
+    ``HTTPServer.server_bind`` fills ``server_name`` from ``socket.getfqdn``,
+    which can stall for seconds or minutes when reverse DNS is unavailable.
+    The name is cosmetic for these servers, so the bound address is used.
+    """
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
