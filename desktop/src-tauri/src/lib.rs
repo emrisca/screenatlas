@@ -136,13 +136,31 @@ fn load_saved_library(repo_root: &Path) -> Option<String> {
     parsed.library
 }
 
+fn gallery_log_path() -> PathBuf {
+    std::env::temp_dir().join("screenatlas-gallery.log")
+}
+
 fn start_gallery_process(repo_root: &Path, root: &str) -> Result<(u16, Child), String> {
     let port = free_loopback_port()?;
+    // The gallery logs every request. A pipe that nobody drains fills after a few
+    // hundred requests and blocks every handler, so log to a file instead, and
+    // let the server stop itself if this process is gone.
+    let log = File::create(gallery_log_path())
+        .map_err(|e| format!("Failed to open the gallery log: {e}"))?;
     let child = Command::new(python_bin())
         .current_dir(repo_root)
-        .args(["-m", "screenatlas", "serve", root, "--port", &port.to_string()])
+        .args([
+            "-m",
+            "screenatlas",
+            "serve",
+            root,
+            "--port",
+            &port.to_string(),
+            "--parent-pid",
+            &std::process::id().to_string(),
+        ])
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::from(log))
         .spawn()
         .map_err(|e| format!("Failed to start Python gallery server: {e}"))?;
     wait_for_healthz(port)?;

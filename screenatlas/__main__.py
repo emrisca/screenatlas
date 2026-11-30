@@ -149,6 +149,8 @@ def main():
     serve = commands.add_parser("serve", help="serve the local gallery on loopback")
     serve.add_argument("root", nargs="?", type=Path, help="library folder (defaults to the saved selection)")
     serve.add_argument("--port", type=port_number, default=8765, help="loopback port, 0 for any free port (default 8765)")
+    serve.add_argument("--parent-pid", type=positive_integer,
+                       help="exit when this process is gone (used by the desktop app)")
     capture = commands.add_parser("capture", help="serve the loopback browser-capture bridge")
     capture.add_argument("root", nargs="?", type=Path, help="library folder (defaults to the saved selection)")
     capture.add_argument("--port", type=port_number, default=8766, help="loopback port, 0 for any free port (default 8766)")
@@ -218,6 +220,8 @@ def main():
             from .gallery import http_server
             root = args.root if args.root is not None else selected_library()
             server = http_server(root, args.port)
+            if args.parent_pid is not None:
+                exit_when_parent_gone(server, args.parent_pid)
             host, port = server.server_address[:2]
             print(f"Serving {root} at http://{host}:{port}/ (loopback only; press Ctrl+C to stop)")
             try:

@@ -88,6 +88,10 @@ function normalizeUrl(raw: string): string | null {
   }
 }
 
+// Each card decodes a full PNG, so the grid mounts a page at a time instead of
+// every screenshot in the library.
+const PAGE_SIZE = 24;
+
 function ScreenThumb({ id, label, cache, onLoad }: {
   id: number;
   label: string;
@@ -121,6 +125,26 @@ export default function App() {
   const [platformFilter, setPlatformFilter] = useState("");
   const [flowFilter, setFlowFilter] = useState("");
   const [tagFilter, setTagFilter] = useState("");
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const gridSentinel = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [q, fts, appFilter, platformFilter, flowFilter, tagFilter]);
+
+  useEffect(() => {
+    const node = gridSentinel.current;
+    if (!node) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((entry) => entry.isIntersecting)) return;
+        setVisibleCount((count) => (count < screens.length ? count + PAGE_SIZE : count));
+      },
+      { rootMargin: "600px 0px" }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [screens.length, visibleCount]);
 
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [compareIds, setCompareIds] = useState<number[]>([]);
@@ -779,7 +803,7 @@ export default function App() {
           ) : (
             <div className="content-split">
               <section className="grid">
-                {screens.map((s) => (
+                {screens.slice(0, visibleCount).map((s) => (
                   <div
                     key={s.id}
                     className={`card ${selectedId === s.id ? "selected" : ""}`}
@@ -817,6 +841,16 @@ export default function App() {
                     </div>
                   </div>
                 ))}
+                {visibleCount < screens.length && (
+                  <div className="grid-sentinel" ref={gridSentinel}>
+                    <button
+                      className="secondary"
+                      onClick={() => setVisibleCount((count) => count + PAGE_SIZE)}
+                    >
+                      Load more ({screens.length - visibleCount} left)
+                    </button>
+                  </div>
+                )}
                 {screens.length === 0 && (
                   <div className="muted empty-grid">
                     No screenshots match. Use <strong>Import PNG Folder</strong> or the browser
