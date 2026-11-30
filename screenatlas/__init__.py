@@ -1,0 +1,1 @@
+"""ScreenAtlas local screenshot catalog."""

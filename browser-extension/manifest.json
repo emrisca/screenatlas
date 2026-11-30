@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "ScreenAtlas Capture",
+  "version": "0.1.0",
+  "description": "User-triggered capture of the current tab into a local ScreenAtlas library.",
+  "action": {
+    "default_title": "Capture to ScreenAtlas",
+    "default_popup": "popup.html"
+  },
+  "permissions": ["activeTab", "debugger"],
+  "host_permissions": ["http://127.0.0.1/*"]
+}

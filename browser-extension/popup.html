@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Capture to ScreenAtlas</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 13px/1.45 system-ui, sans-serif; width: 380px; margin: 0; padding: 14px; }
+  h1 { font-size: 15px; margin: 0 0 .5rem; }
+  h2 { font-size: 13px; margin: 1rem 0 .35rem; }
+  p { margin: .5rem 0; }
+  hr { border: 0; border-top: 1px solid #8884; margin: 1rem 0 .25rem; }
+  label { display: flex; flex-direction: column; gap: .2rem; margin-bottom: .5rem; }
+  input, textarea, select, button { font: inherit; padding: .35rem .5rem; border-radius: .3rem;
+    border: 1px solid #8888; background: transparent; color: inherit; }
+  button { cursor: pointer; background: #2b6cb0; border-color: #2b6cb0; color: #fff; }
+  button.secondary { background: transparent; color: inherit; border-color: #8888; }
+  button:disabled { opacity: .55; cursor: default; }
+  .row { display: flex; gap: .5rem; margin: .6rem 0; }
+  .row button { flex: 1; }
+  .muted { color: #777; }
+  .ok { color: #276749; }
+  .error { color: #c53030; }
+  .fine { font-size: 11px; color: #777; margin-top: .75rem; }
+  #page { word-break: break-word; }
+  #progress { max-height: 9rem; overflow-y: auto; font-size: 11px; line-height: 1.5;
+    border: 1px solid #8884; border-radius: .3rem; padding: .35rem .5rem; word-break: break-word; }
+  #progress:empty { display: none; }
+  #progress div { padding: .1rem 0; }
+</style>
+</head>
+<body>
+<h1>ScreenAtlas capture</h1>
+<p id="page" class="muted">Checking the current tab…</p>
+<label>Capture bridge
+  <input id="bridge" value="http://127.0.0.1:8766" spellcheck="false">
+</label>
+<button id="connect" class="secondary">Reconnect</button>
+<label>Tags <input id="tags" placeholder="login, mobile"></label>
+<label>Notes <textarea id="notes" rows="2"></textarea></label>
+<div class="row">
+  <button id="viewport">Capture viewport</button>
+  <button id="full">Capture full page</button>
+</div>
+<p id="status" class="muted" role="status"></p>
+
+<hr>
+<h2>Collect from URLs</h2>
+<p class="fine">Each URL opens in a background tab, is captured with the debugging protocol,
+and then the tab closes. Keep this popup open while it runs. The tags and notes above apply
+to every capture.</p>
+<label>URLs (one per line, max 25)
+  <textarea id="urls" rows="3" spellcheck="false"
+    placeholder="https://example.com/pricing&#10;https://example.com/login"></textarea>
+</label>
+<label>Collection capture
+  <select id="mode">
+    <option value="viewport">Viewport (visible area)</option>
+    <option value="full">Full page</option>
+  </select>
+</label>
+<div class="row">
+  <button id="collect">Collect URLs</button>
+  <button id="stop" class="secondary" disabled>Stop</button>
+</div>
+<div id="progress" role="log" aria-live="polite"></div>
+
+<p class="fine">Only the tab you capture, or tabs this popup opens for your URL list, are sent to the
+local bridge. No cookies, passwords, history, or page storage are read. Debugger-based capture
+shows a browser banner while it runs.</p>
+<script src="popup.js"></script>
+</body>
+</html>

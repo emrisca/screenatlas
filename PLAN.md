@@ -6,7 +6,7 @@ A local-first design-reference library for your own screenshots and metadata, ex
 
 - Keep screenshot files, metadata, and search index on the user's machine by default.
 - Make UI references easy to catalog, search, inspect, and compare.
-- Expose the library through a small, well-described MCP server.
+- Expose the library through a small, well-described standards-based MCP server for compatible agent harnesses, without relying on any one harness.
 - Provide skills that guide agents through reference discovery, pattern analysis, and evidence-based design critique.
 - Make setup and backups understandable; never silently upload private screenshots.
 
@@ -25,10 +25,10 @@ A local-first design-reference library for your own screenshots and metadata, ex
 4. **Search** — first ship SQLite full-text search plus filters and deterministic ranking. Add optional local visual embeddings later behind a pluggable interface.
 5. **Local interface** — local-only browser UI for a searchable screenshot gallery, detail/edit view, import, and collection browsing. Serve on loopback only by default; make no cloud account or upload required.
 6. **Browser capture** — user-initiated capture of a page from a browser session the user has already signed into, via an explicit local browser integration. Capture the rendered viewport or full page and save it into the selected library with URL, title, timestamp, and optional notes. Do not collect passwords, cookies, tokens, or browser storage; do not bypass site access controls. Make the scope visible and require the user to trigger each capture.
-7. **MCP server** — Python server using stdio transport, with tools such as `search_screens`, `get_screen`, `list_apps`, `list_flows`, and `compare_screens`. Return metadata and paths resolved within the selected library root; do not copy or expose image bytes unnecessarily.
+7. **MCP server** — a local stdio server for compatible MCP clients, with read-only tools for searching, details, facets, and metadata comparison. The current tools return metadata without image paths or bytes; future image access needs a separately designed, explicit route.
 8. **Agent skills** — portable skill instructions for searching, inspecting, citing selected references, and synthesizing patterns without claiming a screenshot proves more than it shows.
-9. **Model-assisted workflow** — an MCP-capable model discovers the library tools, searches with the user's design intent, receives relevant metadata and local screenshot references, inspects the selected screenshots when the client supports image viewing, then compares patterns and reports conclusions with reference IDs. Skills provide the repeatable workflow and constraints; the MCP server provides the data/actions. The interface must explain that image visibility depends on the connected model/client and never imply the model can see a file it only received as a path.
-10. **Hermes integration** — document the local MCP config and skill installation/use; do not modify a user's Hermes configuration automatically.
+9. **Model-assisted workflow** — a compatible harness discovers the library tools, searches with the user's design intent, and receives metadata with screenshot IDs. It can inspect image pixels only if a separate supported image-delivery route is available and explicitly used; the current MCP server supplies neither paths nor image bytes. Skills guide repeatable analysis without implying the model has seen pixels.
+10. **Harness integrations** — document generic local MCP stdio launch settings and portable workflows, with Hermes as one example. Other harnesses need compatible stdio and their own configuration format; do not change their settings automatically or claim untested compatibility.
 
 ## Milestones
 
@@ -39,47 +39,47 @@ A local-first design-reference library for your own screenshots and metadata, ex
 - [ ] Add license, contribution guide, and issue templates.
 
 ### 1. Catalog and ingestion
-- [ ] Define SQLite schema and migrations for screenshots, apps, flows, tags, and provenance.
-- [ ] Implement safe directory import with supported image formats, duplicate detection by SHA-256, and clear errors.
-- [ ] Implement metadata editing and deletion without deleting originals by default.
-- [ ] Add CLI commands for initialize, import, list, show, tag, and search.
-- [ ] Test paths with spaces, duplicate files, corrupt images, and large folders.
+- [x] Define SQLite schema and migrations for screenshots, apps, flows, tags, and provenance.
+- [x] Implement safe directory import with supported image formats, duplicate detection by SHA-256, and clear errors. (PNG only; nonrecursive.)
+- [x] Implement metadata editing and deletion without deleting originals by default.
+- [x] Add CLI commands for initialize, import, list, show, tag, and search.
+- [x] Test paths with spaces, duplicate files, corrupt images, and large folders.
 
 ### 2. Search and preview
-- [ ] Implement FTS search across user-provided metadata and notes.
-- [ ] Add filters for app, platform, flow, tags, and dimensions.
-- [ ] Return stable result ordering and explain why each result matched.
-- [ ] Add optional local visual similarity as a separately installable feature only after baseline benchmarks.
+- [x] Implement FTS search across user-provided metadata and notes.
+- [x] Add filters for app, platform, flow, tags, and dimensions.
+- [x] Return stable result ordering and explain why each result matched.
+- [x] Add optional local visual similarity as a separately installable feature only after baseline benchmarks.
 
 ### 3. MCP server
-- [ ] Implement stdio MCP server and JSON-schema tool definitions.
-- [ ] Add read-only tools first: search, get details, list facets, compare metadata.
-- [ ] Validate all requested IDs and paths against the configured library root.
-- [ ] Avoid arbitrary filesystem access; make write operations opt-in and narrowly scoped.
-- [ ] Add tool-level tests and a documented Hermes configuration example.
+- [x] Implement stdio MCP server and JSON-schema tool definitions.
+- [x] Add read-only tools first: search, get details, list facets, compare metadata.
+- [x] Validate all requested IDs and paths against the configured library root. (MCP snapshot assumes no concurrent in-place mutation.)
+- [x] Avoid arbitrary filesystem access; make write operations opt-in and narrowly scoped. (MCP is read-only.)
+- [x] Add tool-level tests and generic stdio launch guidance, including a documented Hermes configuration example.
 
 ### 4. Skills and model workflows
-- [ ] Create skills for reference search, pattern comparison, and design critique, with explicit prompts/examples showing how an MCP-capable model uses the tools.
-- [ ] Document the end-to-end path: user asks → model searches → user/model selects references → client supplies viewable screenshots → model analyzes → response cites stable reference IDs.
-- [ ] Define MCP tool schemas, result fields, pagination, errors, and image/path behavior in user-facing docs.
-- [ ] Require agents to cite local reference IDs/metadata in conclusions and distinguish observations from inferences.
-- [ ] State client/model limitations clearly: local paths alone do not guarantee the model can inspect image pixels; provide an image-capable route only where supported and approved.
-- [ ] Test skills with representative queries and a small synthetic fixture set.
+- [x] Create skills for reference search, pattern comparison, and design critique, with explicit prompts/examples showing how an MCP-capable model uses the tools.
+- [x] Document the end-to-end path: user asks → model searches → user/model selects references → client supplies viewable screenshots → model analyzes → response cites catalog-scoped reference IDs. (Image delivery is external to the current server.)
+- [x] Define MCP tool schemas, result fields, pagination, errors, and image/path behavior in user-facing docs.
+- [x] Require agents to cite local reference IDs/metadata in conclusions and distinguish observations from inferences. (This is guidance, not enforcement of model behavior.)
+- [x] State client/model limitations clearly and document a user-initiated, ID-labeled manual image-input route where supported and approved. (No automatic image delivery; other harnesses remain unverified.)
+- [x] Test skills with representative queries and a small synthetic fixture set. (Same-assistant self-evaluation; independent-agent and cross-harness behavior unverified.)
 
 ### 5. Setup and interface
-- [ ] Build a first-run setup wizard to create/open a library, select its location (including an external drive), check access, and explain local storage.
-- [ ] Store the selected library path in app settings; support switching libraries without silently moving or deleting data.
-- [ ] Handle disconnected external drives gracefully and never initialize over an existing library without explicit confirmation.
-- [ ] Build a local browser gallery with search, filters, screenshot detail, metadata editing, and import progress.
-- [ ] Bind the UI to loopback by default; document any future LAN sharing as an explicit opt-in with security warnings.
-- [ ] Add backup/export and restore checks.
+- [x] Build a first-run setup wizard to create/open a library, select its location (including an external drive), check access, and explain local storage. (CLI wizard; non-empty folders and missing folders require explicit confirmation.)
+- [x] Store the selected library path in app settings; support switching libraries without silently moving or deleting data. (Only the path is stored, in a local settings file outside the library.)
+- [x] Handle disconnected external drives gracefully and never initialize over an existing library without explicit confirmation. (A missing library is reported before any write.)
+- [x] Build a local browser gallery with search, filters, screenshot detail, metadata editing, and import progress. (Gallery, search, filters, detail, edit, capture provenance, and per-file import results are implemented; import results stream to the page as each file finishes.)
+- [x] Bind the UI to loopback by default; document any future LAN sharing as an explicit opt-in with security warnings. (127.0.0.1 only; no LAN option yet.)
+- [x] Add backup/export and restore checks. (Manifest-based backup, verify command, and restore into a new or empty library; unmanaged image paths and mismatched catalogs are rejected.)
 
 ### 6. Browser capture
-- [ ] Design an explicit opt-in integration with the user's existing browser; prefer a small extension or other user-controlled bridge over reading browser profile files.
-- [ ] Let the user capture the current tab's viewport or full page and save the rendered screenshot to the configured library.
-- [ ] Save capture provenance (URL, title, time, viewport dimensions) and let the user add tags/notes.
-- [ ] Do not read/export cookies, credentials, tokens, or browser storage; do not navigate around access controls.
-- [ ] Handle unsupported pages, blocked captures, and browser disconnects with clear errors; never claim a partial capture is complete.
+- [x] Design an explicit opt-in integration with the user's existing browser; prefer a small extension or other user-controlled bridge over reading browser profile files. (Unpacked MV3 extension plus a loopback bridge; no browser profile files are read.)
+- [x] Let the user capture the current tab's viewport or full page and save the rendered screenshot to the configured library. (Viewport uses Chrome's visible-tab capture; full page uses the debugging protocol, capped at 16,000 px per side. The extension can also collect up to 25 user-supplied http/https URLs in its own background tabs.)
+- [x] Save capture provenance (URL, title, time, viewport dimensions) and let the user add tags/notes. (URL and UTC time go in the provenance row; title and captured pixel dimensions go in its note because the schema has no columns for them; notes/tags use existing metadata fields.)
+- [x] Do not read/export cookies, credentials, tokens, or browser storage; do not navigate around access controls. (Permissions are activeTab, debugger, and loopback host access only; no content scripts or stored data.)
+- [x] Handle unsupported pages, blocked captures, and browser disconnects with clear errors; never claim a partial capture is complete. (Browser errors and bridge failures are shown in the popup; the server rejects malformed, incomplete, oversized, unpaired, or v1-catalog captures without writing. Fixed or lazy full-page content can still be missing from an otherwise valid image, which the docs state.)
 
 ### 7. Release readiness
 - [ ] Add privacy/security review, dependency audit, and cross-platform CI.
@@ -89,7 +89,7 @@ A local-first design-reference library for your own screenshots and metadata, ex
 
 - A user can initialize a library and import a folder of screenshots without uploading them.
 - Search finds expected screenshots by app, tags, flow, and notes, with deterministic results.
-- MCP client can discover and call the read-only tools over stdio.
+- A compatible MCP client can discover and call the read-only tools over stdio; support varies by harness and has not been verified for every client.
 - Every returned screenshot is identified by a stable ID and its path is constrained to the configured library.
 - Tests cover duplicate detection, invalid files, path traversal attempts, and empty libraries.
 - Documentation explains exactly what remains local and what (if anything) leaves the machine.

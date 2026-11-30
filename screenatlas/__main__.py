@@ -1,0 +1,194 @@
+import argparse
+import json
+from pathlib import Path
+import sqlite3
+
+from .importer import import_png, import_png_folder
+from .library import init_catalog, migrate_catalog
+from .metadata import edit_metadata, remove_screenshot
+from .browse import explain_search, filter_screenshots, full_text_search, read_screenshots
+from .settings import selected_library
+
+
+def positive_integer(value):
+    try:
+        number = int(value)
+        if number > 0:
+            return number
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("must be a positive integer")
+
+
+def port_number(value):
+    try:
+        number = int(value)
+        if 0 <= number <= 65535:
+            return number
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("must be a port between 0 and 65535")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="screenatlas")
+    commands = parser.add_subparsers(dest="command", required=True)
+    init = commands.add_parser("init", help="initialize a local library catalog")
+    init.add_argument("root", type=Path, help="existing library directory")
+    migrate = commands.add_parser("migrate", help="migrate an existing catalog to version 2")
+    migrate.add_argument("root", type=Path, help="existing initialized library directory")
+    image_import = commands.add_parser("import", help="import one PNG into a local library")
+    image_import.add_argument("root", type=Path, help="existing initialized library directory")
+    image_import.add_argument("source", type=Path, help="source PNG file")
+    folder_import = commands.add_parser("import-folder", help="import PNG files from one local folder")
+    folder_import.add_argument("root", type=Path, help="existing initialized library directory")
+    folder_import.add_argument("source", type=Path, help="source directory (not recursive)")
+    edit = commands.add_parser("edit", help="edit metadata and tags for a screenshot")
+    edit.add_argument("root", type=Path, help="existing version 2 library directory")
+    edit.add_argument("id", type=int, help="screenshot ID")
+    for field in ("app", "flow", "platform", "screen", "notes", "source-url"):
+        group = edit.add_mutually_exclusive_group()
+        destination = field.replace("-", "_")
+        group.add_argument(f"--{field}", dest=destination, default=argparse.SUPPRESS)
+        group.add_argument(f"--clear-{field}", dest=destination, action="store_const", const=None,
+                           default=argparse.SUPPRESS)
+    tags = edit.add_mutually_exclusive_group()
+    tags.add_argument("--tag", dest="tags", action="append", default=argparse.SUPPRESS,
+                      help="replace tags; repeat for multiple tags")
+    tags.add_argument("--clear-tags", dest="tags", action="store_const", const=[], default=argparse.SUPPRESS)
+    tag = commands.add_parser("tag", help="replace or clear screenshot tags")
+    tag.add_argument("root", type=Path, help="existing version 2 library directory")
+    tag.add_argument("id", type=int, help="screenshot ID")
+    tag_options = tag.add_mutually_exclusive_group(required=True)
+    tag_options.add_argument("--tag", dest="tags", action="append", help="replace tags; repeat for multiple tags")
+    tag_options.add_argument("--clear-tags", dest="tags", action="store_const", const=[], help="remove all tags")
+    remove = commands.add_parser("remove", help="remove a catalog entry and keep image files")
+    remove.add_argument("root", type=Path, help="existing version 2 library directory")
+    remove.add_argument("id", type=int, help="screenshot ID")
+    listing = commands.add_parser("list", help="list screenshots in ID order")
+    listing.add_argument("root", type=Path, help="existing library directory")
+    show = commands.add_parser("show", help="show a screenshot by ID")
+    show.add_argument("root", type=Path, help="existing library directory")
+    show.add_argument("id", type=int, help="screenshot ID")
+    search = commands.add_parser("search", help="search screenshot paths and metadata")
+    search.add_argument("root", type=Path, help="existing library directory")
+    search.add_argument("query", nargs="?", help="literal case-insensitive substring")
+    search.add_argument("--fts", action="store_true", help="interpret query using SQLite FTS5 syntax")
+    search.add_argument("--explain", action="store_true", help="include match explanations")
+    for field in ("app", "platform", "flow"):
+        search.add_argument(f"--{field}", help=f"exact case-insensitive {field} name")
+    search.add_argument("--tag", dest="tags", action="append", help="require this tag; repeat to require all")
+    for name in ("min-width", "max-width", "min-height", "max-height"):
+        search.add_argument(f"--{name}", type=positive_integer, help="inclusive pixel bound")
+    similar = commands.add_parser("similar", help="find visually similar managed screenshots (optional Pillow)")
+    similar.add_argument("root", type=Path, help="existing library directory")
+    similar.add_argument("id", type=int, help="reference screenshot ID")
+    similar.add_argument("--limit", type=positive_integer, default=10, help="maximum results, 1 to 100 (default 10)")
+    setup = commands.add_parser("setup", help="create or open a local library and remember it")
+    setup.add_argument("root", nargs="?", type=Path, help="library folder (prompts when omitted)")
+    serve = commands.add_parser("serve", help="serve the local gallery on loopback")
+    serve.add_argument("root", nargs="?", type=Path, help="library folder (defaults to the saved selection)")
+    serve.add_argument("--port", type=port_number, default=8765, help="loopback port, 0 for any free port (default 8765)")
+    capture = commands.add_parser("capture", help="serve the loopback browser-capture bridge")
+    capture.add_argument("root", nargs="?", type=Path, help="library folder (defaults to the saved selection)")
+    capture.add_argument("--port", type=port_number, default=8766, help="loopback port, 0 for any free port (default 8766)")
+    backup = commands.add_parser("backup", help="copy a library to a new folder and verify it")
+    backup.add_argument("root", type=Path, help="existing library directory")
+    backup.add_argument("destination", type=Path, help="new or empty backup directory")
+    verify_backup = commands.add_parser("verify-backup", help="re-check a ScreenAtlas backup")
+    verify_backup.add_argument("destination", type=Path, help="backup directory to verify")
+    restore = commands.add_parser("restore-backup", help="restore a verified backup into a new library")
+    restore.add_argument("source", type=Path, help="verified backup directory")
+    restore.add_argument("destination", type=Path, help="new or empty library directory")
+    args = parser.parse_args()
+    if args.command == "search":
+        filters = {name: getattr(args, name) for name in
+                   ("app", "platform", "flow", "tags", "min_width", "max_width", "min_height", "max_height")}
+        if args.query is None and not any(value is not None for value in filters.values()):
+            search.error("provide a query or at least one filter")
+    try:
+        if args.command == "init":
+            init_catalog(args.root)
+        elif args.command == "migrate":
+            print("Migrated catalog to version 2." if migrate_catalog(args.root) else "Catalog is already version 2.")
+        elif args.command == "import":
+            import_png(args.root, args.source)
+        elif args.command == "edit":
+            changes = {field: getattr(args, field) for field in
+                       ("app", "flow", "platform", "screen", "notes", "source_url") if hasattr(args, field)}
+            edit_metadata(args.root, args.id, changes, getattr(args, "tags", None))
+            print(f"Updated screenshot {args.id}.")
+        elif args.command == "tag":
+            edit_metadata(args.root, args.id, {}, args.tags)
+            print(f"Updated tags for screenshot {args.id}.")
+        elif args.command == "remove":
+            remove_screenshot(args.root, args.id)
+            print(f"Removed screenshot {args.id} from the catalog; image files were kept.")
+        elif args.command == "similar":
+            from .similarity import find_similar
+            print(json.dumps(find_similar(args.root, args.id, args.limit), ensure_ascii=True, indent=2))
+        elif args.command in ("list", "show", "search"):
+            if args.command == "search" and args.fts and args.query is not None:
+                results = full_text_search(args.root, args.query)
+            else:
+                results = read_screenshots(args.root, screenshot_id=args.id if args.command == "show" else None,
+                                           query=args.query if args.command == "search" else None)
+            if args.command == "search":
+                results = filter_screenshots(results, filters)
+                if args.explain:
+                    results = explain_search(results, args.query, args.fts, filters)
+            print(json.dumps(results[0] if args.command == "show" else results, ensure_ascii=True, indent=2))
+        elif args.command == "setup":
+            from .setup import run_setup
+            run_setup(args.root)
+        elif args.command == "serve":
+            from .gallery import http_server
+            root = args.root if args.root is not None else selected_library()
+            server = http_server(root, args.port)
+            host, port = server.server_address[:2]
+            print(f"Serving {root} at http://{host}:{port}/ (loopback only; press Ctrl+C to stop)")
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                print("\nStopped.")
+            finally:
+                server.server_close()
+        elif args.command == "capture":
+            from .capture import capture_server
+            root = args.root if args.root is not None else selected_library()
+            server = capture_server(root, args.port)
+            host, port = server.server_address[:2]
+            print(f"Capture bridge for {root} at http://{host}:{port}/ (loopback only; press Ctrl+C to stop)")
+            print("Pairing token (valid for this run): " + server.token)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                print("\nStopped.")
+            finally:
+                server.server_close()
+        elif args.command == "backup":
+            from .backup import backup_library
+            manifest = backup_library(args.root, args.destination)
+            print(f"Verified backup of {manifest['screenshots']} screenshot(s) in {args.destination}.")
+        elif args.command == "verify-backup":
+            from .backup import verify_backup
+            result = verify_backup(args.destination)
+            print(f"Backup OK: {result['screenshots']} screenshot(s), catalog {result['catalog']}.")
+        elif args.command == "restore-backup":
+            from .backup import restore_backup
+            result = restore_backup(args.source, args.destination)
+            print(f"Restored {result['screenshots']} screenshot(s) into {args.destination}.")
+        else:
+            counts = {status: 0 for status in ("imported", "duplicate", "skipped", "failed")}
+            for status, name, detail in import_png_folder(args.root, args.source):
+                counts[status] += 1
+                print(f"{status}: {name!r}" + (f" — {detail}" if detail else ""))
+            print("Summary: " + ", ".join(f"{status}={count}" for status, count in counts.items()))
+            if counts["failed"]:
+                parser.exit(1)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        parser.exit(1, f"screenatlas: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
