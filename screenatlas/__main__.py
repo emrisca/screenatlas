@@ -33,17 +33,50 @@ def port_number(value):
     raise argparse.ArgumentTypeError("must be a port between 0 and 65535")
 
 
+def parent_is_alive(pid):
+    """Report whether pid still exists, without disturbing it.
+
+    ``os.kill(pid, 0)`` is only a permission probe on POSIX. On Windows any
+    non-console signal is passed to ``TerminateProcess``, so probing a live
+    parent that way would kill the desktop app; Windows waits on a
+    synchronizable process handle with a zero timeout instead.
+    """
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        kernel32.WaitForSingleObject.restype = ctypes.c_ulong
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        synchronize = 0x00100000
+        error_invalid_parameter = 87
+        wait_object_0 = 0x00000000
+        handle = kernel32.OpenProcess(synchronize, False, pid)
+        if not handle:
+            # Only a missing process proves absence; access denied still means it exists.
+            return ctypes.get_last_error() != error_invalid_parameter
+        try:
+            return kernel32.WaitForSingleObject(handle, 0) != wait_object_0
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def exit_when_parent_gone(parent_pid, interval=1.0):
     """Stop a desktop-started bridge once the app that owns it has exited."""
     def watch():
         while True:
             time.sleep(interval)
-            try:
-                os.kill(parent_pid, 0)
-            except ProcessLookupError:
+            if not parent_is_alive(parent_pid):
                 os._exit(0)
-            except PermissionError:
-                continue
 
     threading.Thread(target=watch, name="parent-watchdog", daemon=True).start()
 

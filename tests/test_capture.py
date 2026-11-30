@@ -9,11 +9,12 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 import zlib
 
-from screenatlas import library
+from screenatlas import library, __main__ as cli
 from screenatlas.capture import METADATA_LIMITS, capture_server
 
 
@@ -374,13 +375,33 @@ class CaptureTests(unittest.TestCase):
                                    headers={"Content-Type": "application/json"})
         self.assertEqual(response.status, 401)
 
+    def start_sleeper(self):
+        child = subprocess.Popen([sys.executable, "-B", "-c", "import time; time.sleep(60)"])
+
+        def stop():
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+        self.addCleanup(stop)
+        return child
+
+    def test_parent_probe_leaves_a_live_process_running(self):
+        # On Windows os.kill(pid, 0) terminates the target; the probe must not do that.
+        child = self.start_sleeper()
+        self.assertTrue(cli.parent_is_alive(child.pid))
+        self.assertIsNone(child.poll(), "probing the parent killed it")
+        child.kill()
+        child.wait()
+        self.assertFalse(cli.parent_is_alive(child.pid))
+
     def test_capture_bridge_exits_when_its_parent_is_gone(self):
         # The desktop app passes its own PID so a bridge never outlives it and squats the port.
-        gone = subprocess.Popen([sys.executable, "-B", "-c", "pass"])
-        gone.wait()
+        # A live parent keeps the bridge up; killing the parent must end it.
+        parent = self.start_sleeper()
         process = subprocess.Popen(
             [sys.executable, "-B", "-m", "screenatlas", "capture", str(self.root),
-             "--port", "0", "--parent-pid", str(gone.pid)],
+             "--port", "0", "--parent-pid", str(parent.pid)],
             cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
         def stop():
@@ -389,7 +410,11 @@ class CaptureTests(unittest.TestCase):
                 process.wait()
 
         self.addCleanup(stop)
-        self.assertEqual(process.wait(timeout=10), 0)
+        time.sleep(1.5)
+        self.assertIsNone(process.poll(), "bridge exited while its parent was still alive")
+        parent.kill()
+        parent.wait()
+        self.assertEqual(process.wait(timeout=15), 0)
 
     def test_only_loopback_hosts_are_served(self):
         for path in ("/capture/pair", "/capture/health"):
