@@ -210,7 +210,9 @@ async function readPageMetadata(target, fallbackUrl) {
   return page;
 }
 
-async function collectPage(url, full) {
+// Phase one: open a background tab and wait until the page has loaded. The tab
+// stays open so a later phase can capture it without loading it twice.
+async function openCollectPage(url) {
   const created = await chrome.tabs.create({ url: "about:blank", active: false });
   if (!created || created.id === undefined) {
     throw new Error("The browser would not open a background tab.");
@@ -233,18 +235,32 @@ async function collectPage(url, full) {
       loaded.catch(() => {});
       throw error;
     }
-    await new Promise((resolve) => setTimeout(resolve, COLLECTION_SETTLE_MS));
-    const page = await readPageMetadata(target, url);
-    const image = await screenshotFromTarget(target, full);
-    return { ...image, page };
-  } finally {
+    return { target, tabId: created.id, url };
+  } catch (error) {
     if (attached) {
       await chrome.debugger.detach(target).catch(() => {});
     }
     await chrome.tabs.remove(created.id).catch(() => {});
     openTabs.delete(created.id);
+    throw error;
   }
 }
+
+// Phase two: capture an already loaded tab, then close it.
+async function captureOpenPage(handle, full) {
+  const { target, tabId, url } = handle;
+  try {
+    await new Promise((resolve) => setTimeout(resolve, COLLECTION_SETTLE_MS));
+    const page = await readPageMetadata(target, url);
+    const image = await screenshotFromTarget(target, full);
+    return { ...image, page };
+  } finally {
+    await chrome.debugger.detach(target).catch(() => {});
+    await chrome.tabs.remove(tabId).catch(() => {});
+    openTabs.delete(tabId);
+  }
+}
+
 
 function splitTags(value) {
   const tags = [];
@@ -358,52 +374,85 @@ async function runUrls(urls, full, tags, notes, onProcessed) {
   elements.progress.textContent = "";
   setProgress(0, urls.length);
   appendProgress(
-    `Collecting ${urls.length} URL(s) as ${full ? "full pages" : "viewports"}, ` +
-    `${CHUNK_SIZE} tab(s) at a time…`, "muted");
+    `Collecting ${urls.length} URL(s) as ${full ? "full pages" : "viewports"}: ` +
+    `${CHUNK_SIZE} tab(s) load, the next ${CHUNK_SIZE} preload, then the first group is ` +
+    `captured while a new group loads…`, "muted");
   let processed = 0;
   let saved = 0;
   let duplicates = 0;
   let failed = 0;
 
-  async function collectOne(url, index) {
+  async function finishOne(entry) {
     try {
-      const image = await collectPage(url, full);
+      if (entry.error) {
+        throw entry.error;
+      }
+      const image = await captureOpenPage(entry.handle, full);
+      entry.handle = null;
       const result = await postCapture(image, image.page, tags, notes, false);
       if (result.status === "imported") {
         saved += 1;
-        appendProgress(`${index + 1}/${urls.length} saved as #${result.id}`, "ok");
+        appendProgress(`${entry.index + 1}/${urls.length} saved as #${result.id}`, "ok");
       } else {
         duplicates += 1;
         appendProgress(
-          `${index + 1}/${urls.length} already in the library as #${result.id}`, "muted");
+          `${entry.index + 1}/${urls.length} already in the library as #${result.id}`, "muted");
       }
     } catch (error) {
       failed += 1;
-      appendProgress(`${index + 1}/${urls.length} ${url} — ${describe(error)}`, "error");
+      appendProgress(
+        `${entry.index + 1}/${urls.length} ${entry.url} — ${describe(error)}`, "error");
     } finally {
       processed += 1;
       setProgress(processed, urls.length);
       if (onProcessed) {
-        await onProcessed(url);
+        await onProcessed(entry.url);
       }
     }
   }
 
-  // Work through the list in small chunks so a long list never opens more than
-  // CHUNK_SIZE background tabs at once, however many URLs it holds.
+  const groups = [];
   for (let start = 0; start < urls.length; start += CHUNK_SIZE) {
-    if (!collecting) {
-      break;
+    const group = [];
+    for (let index = start; index < Math.min(start + CHUNK_SIZE, urls.length); index += 1) {
+      group.push({ url: urls[index], index, handle: null, error: null });
     }
-    const chunk = [];
-    for (let offset = 0; offset < CHUNK_SIZE; offset += 1) {
-      const index = start + offset;
-      if (index >= urls.length || !collecting) {
-        break;
+    groups.push(group);
+  }
+
+  async function loadGroup(group) {
+    await Promise.all(group.map(async (entry) => {
+      try {
+        entry.handle = await openCollectPage(entry.url);
+      } catch (error) {
+        entry.error = error;
       }
-      chunk.push({ url: urls[index], index });
+    }));
+  }
+
+  async function captureGroup(group) {
+    await Promise.all(group.map(finishOne));
+  }
+
+  // Load one group, preload the next, then capture the first while the group
+  // after it loads. At most two groups of tabs are ever open, and every page is
+  // loaded once, so later groups never wait on a fresh navigation.
+  let nextToLoad = 0;
+  async function loadNextGroup() {
+    if (nextToLoad >= groups.length || !collecting) {
+      return null;
     }
-    await Promise.all(chunk.map(({ url, index }) => collectOne(url, index)));
+    const group = groups[nextToLoad];
+    nextToLoad += 1;
+    await loadGroup(group);
+    return group;
+  }
+
+  let pending = await loadNextGroup();
+  while (pending) {
+    const preloaded = await loadNextGroup();
+    await captureGroup(pending);
+    pending = preloaded;
   }
 
   const stopped = !collecting && processed < urls.length;
