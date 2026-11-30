@@ -1,113 +1,43 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, ask } from "@tauri-apps/plugin-dialog";
 import { withPendingRemovals } from "./screenUpdates";
-
-interface Provenance {
-  source_url?: string | null;
-  captured_at?: string | null;
-  notes?: string | null;
-}
-
-interface ScreenRecord {
-  id: number;
-  relative_path: string;
-  sha256: string;
-  app?: string | null;
-  flow?: string | null;
-  platform?: string | null;
-  screen?: string | null;
-  notes?: string | null;
-  width?: number | null;
-  height?: number | null;
-  file_type?: string | null;
-  tags: string[];
-  provenance?: Provenance[];
-}
-
-interface Facets {
-  apps: string[];
-  flows: string[];
-  platforms: string[];
-  tags: string[];
-}
-
-interface ScreensResponse {
-  root: string;
-  total: number;
-  screens: ScreenRecord[];
-  facets: Facets;
-}
-
-interface AppState {
-  library_root: string | null;
-  gallery_port: number | null;
-  capture_running: boolean;
-  capture_port: number;
-  repo_root: string;
-}
-
-interface ImportResponse {
-  folder: string;
-  counts: Record<string, number>;
-  results: Array<{ status: string; name: string; detail: string }>;
-}
-
-interface BridgeStatus {
-  running: boolean;
-  port?: number;
-  queued: number;
-  captures: number;
-  last_capture_at?: string | null;
-  last_url?: string | null;
-}
-
-interface DuplicateGroup {
-  source_url: string;
-  keep: number;
-  remove: number[];
-}
-
-interface DuplicateReport {
-  groups: DuplicateGroup[];
-  duplicates: number;
-}
+import {
+  extractHost,
+  folderBasename,
+  formatDimensions,
+  isTallCapture,
+  normalizeUrl,
+  stepSelection,
+} from "./catalogUtils";
+import type {
+  AppState,
+  BridgeStatus,
+  DuplicateReport,
+  EditFormState,
+  Facets,
+  GridDensity,
+  ImportResponse,
+  ScreenRecord,
+  ScreensResponse,
+} from "./types";
+import { ScreenThumb } from "./components/ScreenThumb";
+import { Sidebar } from "./components/Sidebar";
+import { CaptureDrawer } from "./components/CaptureDrawer";
+import { InspectorPanel } from "./components/InspectorPanel";
+import { LightboxModal } from "./components/LightboxModal";
+import { DedupeModal } from "./components/DedupeModal";
 
 const IDLE_BRIDGE: BridgeStatus = { running: false, queued: 0, captures: 0 };
-
-function normalizeUrl(raw: string): string | null {
-  const value = raw.trim();
-  if (!value) return null;
-  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? value : `https://${value}`;
-  try {
-    const parsed = new URL(withScheme);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    return parsed.href;
-  } catch {
-    return null;
-  }
-}
 
 // Each card decodes a full PNG, so the grid mounts a page at a time instead of
 // every screenshot in the library.
 const PAGE_SIZE = 24;
 
-function ScreenThumb({ id, label, cache, onLoad }: {
-  id: number;
-  label: string;
-  cache: Record<number, string>;
-  onLoad: (id: number) => void;
-}) {
-  useEffect(() => {
-    if (!cache[id]) {
-      onLoad(id);
-    }
-  }, [id, cache, onLoad]);
-
-  if (!cache[id]) {
-    return <div className="thumb-placeholder">Loading #{id}...</div>;
-  }
-  return <img src={cache[id]} alt={label} className="thumb-img" />;
+function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
 }
 
 export default function App() {
@@ -127,30 +57,19 @@ export default function App() {
   const [tagFilter, setTagFilter] = useState("");
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const gridSentinel = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
-  useEffect(() => {
-    setVisibleCount(PAGE_SIZE);
-  }, [q, fts, appFilter, platformFilter, flowFilter, tagFilter]);
-
-  useEffect(() => {
-    const node = gridSentinel.current;
-    if (!node) return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (!entries.some((entry) => entry.isIntersecting)) return;
-        setVisibleCount((count) => (count < screens.length ? count + PAGE_SIZE : count));
-      },
-      { rootMargin: "600px 0px" }
-    );
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [screens.length, visibleCount]);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [captureOpen, setCaptureOpen] = useState(false);
+  const [density, setDensity] = useState<GridDensity>("standard");
+  const [compareFit, setCompareFit] = useState(false);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
 
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [compareIds, setCompareIds] = useState<number[]>([]);
   const [comparing, setComparing] = useState(false);
 
-  const [editForm, setEditForm] = useState({
+  const [editForm, setEditForm] = useState<EditFormState>({
     app: "",
     flow: "",
     platform: "",
@@ -172,6 +91,24 @@ export default function App() {
   const [batchTags, setBatchTags] = useState("");
   const [batchNotes, setBatchNotes] = useState("");
   const [bridge, setBridge] = useState<BridgeStatus>(IDLE_BRIDGE);
+
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [q, fts, appFilter, platformFilter, flowFilter, tagFilter]);
+
+  useEffect(() => {
+    const node = gridSentinel.current;
+    if (!node) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((entry) => entry.isIntersecting)) return;
+        setVisibleCount((count) => (count < screens.length ? count + PAGE_SIZE : count));
+      },
+      { rootMargin: "600px 0px" }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [screens.length, visibleCount]);
 
   const loadImage = useCallback(async (id: number) => {
     try {
@@ -250,39 +187,120 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [appState?.gallery_port, appState?.capture_running, refreshScreens, refreshBridge]);
 
-  const selectedScreen = screens.find((s) => s.id === selectedId) ?? null;
+  const selectedScreen = useMemo(
+    () => screens.find((s) => s.id === selectedId) ?? null,
+    [screens, selectedId]
+  );
+
+  const orderedIds = useMemo(() => screens.map((s) => s.id), [screens]);
+  const selectedIndex = selectedScreen ? orderedIds.indexOf(selectedScreen.id) : -1;
+  const hasPrev = selectedIndex > 0;
+  const hasNext = selectedIndex >= 0 && selectedIndex < orderedIds.length - 1;
 
   useEffect(() => {
-    if (!dedupeReport) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setDedupeReport(null);
-        setStatusMsg("Duplicate removal cancelled.");
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [dedupeReport]);
-
-  useEffect(() => {
-    if (selectedScreen) {
-      setEditForm({
-        app: selectedScreen.app ?? "",
-        flow: selectedScreen.flow ?? "",
-        platform: selectedScreen.platform ?? "",
-        screen: selectedScreen.screen ?? "",
-        tags: selectedScreen.tags.join(", "),
-        notes: selectedScreen.notes ?? "",
-        source_url: selectedScreen.provenance?.[0]?.source_url ?? "",
-      });
-      if (!imageCache[selectedScreen.id]) {
-        loadImage(selectedScreen.id);
-      }
+    if (!selectedScreen) {
+      setLightboxOpen(false);
+      return;
+    }
+    setEditForm({
+      app: selectedScreen.app ?? "",
+      flow: selectedScreen.flow ?? "",
+      platform: selectedScreen.platform ?? "",
+      screen: selectedScreen.screen ?? "",
+      tags: selectedScreen.tags.join(", "),
+      notes: selectedScreen.notes ?? "",
+      source_url: selectedScreen.provenance?.[0]?.source_url ?? "",
+    });
+    if (!imageCache[selectedScreen.id]) {
+      loadImage(selectedScreen.id);
     }
   }, [selectedScreen, imageCache, loadImage]);
 
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
+
+      if (event.key === "Escape") {
+        if (lightboxOpen) {
+          setLightboxOpen(false);
+          return;
+        }
+        if (dedupeReport) {
+          setDedupeReport(null);
+          setStatusMsg("Duplicate removal cancelled.");
+          return;
+        }
+        if (captureOpen) {
+          setCaptureOpen(false);
+          return;
+        }
+        if (selectedId !== null) {
+          setSelectedId(null);
+          return;
+        }
+      }
+
+      if (isTypingTarget(event.target)) return;
+
+      if (event.key === "/") {
+        event.preventDefault();
+        searchInputRef.current?.focus();
+        return;
+      }
+
+      if (event.key === "ArrowLeft" && (selectedId !== null || lightboxOpen)) {
+        event.preventDefault();
+        const prev = stepSelection(orderedIds, selectedId, -1);
+        if (prev !== null) setSelectedId(prev);
+        return;
+      }
+
+      if (event.key === "ArrowRight" && (selectedId !== null || lightboxOpen)) {
+        event.preventDefault();
+        const next = stepSelection(orderedIds, selectedId, 1);
+        if (next !== null) setSelectedId(next);
+        return;
+      }
+
+      if (
+        event.key === " " &&
+        selectedScreen &&
+        !(event.target instanceof HTMLButtonElement)
+      ) {
+        event.preventDefault();
+        setLightboxOpen((openState) => !openState);
+      }
+    };
+
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lightboxOpen, dedupeReport, captureOpen, selectedId, selectedScreen, orderedIds]);
+
+  const hasActiveFilters = Boolean(
+    q.trim() || fts || appFilter || platformFilter || flowFilter || tagFilter
+  );
+
+  function resetFilters() {
+    setQ("");
+    setFts(false);
+    setAppFilter("");
+    setPlatformFilter("");
+    setFlowFilter("");
+    setTagFilter("");
+    setComparing(false);
+  }
+
   async function handleChooseLibrary(createIfMissing: boolean) {
-    const chosen = await open({ directory: true, multiple: false, title: "Select ScreenAtlas Library Folder" });
+    const chosen = await open({
+      directory: true,
+      multiple: false,
+      title: "Select ScreenAtlas Library Folder",
+    });
     if (!chosen || typeof chosen !== "string") return;
     setBusy(true);
     setErrorMsg(null);
@@ -296,6 +314,7 @@ export default function App() {
       setImageCache({});
       setSelectedId(null);
       setCompareIds([]);
+      setComparing(false);
       setStatusMsg(`Opened library: ${chosen}`);
     } catch (err) {
       setErrorMsg(String(err));
@@ -311,7 +330,9 @@ export default function App() {
     try {
       await invoke("open_capture_window", { url: captureUrl });
       setCaptureWindowOpen(true);
-      setStatusMsg("Opened capture window. Navigate to any page, then click Capture Viewport or Capture Full Page.");
+      setStatusMsg(
+        "Opened capture window. Navigate to any page, then click Capture Viewport or Capture Full Page."
+      );
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
@@ -341,7 +362,10 @@ export default function App() {
 
   async function handleSendBatch(e: React.FormEvent) {
     e.preventDefault();
-    const lines = batchUrls.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    const lines = batchUrls
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
     const urls: string[] = [];
     for (const line of lines) {
       const normalized = normalizeUrl(line);
@@ -358,7 +382,10 @@ export default function App() {
     setBusy(true);
     setErrorMsg(null);
     try {
-      const tags = batchTags.split(",").map((tag) => tag.trim()).filter(Boolean);
+      const tags = batchTags
+        .split(",")
+        .map((tag) => tag.trim())
+        .filter(Boolean);
       const res = await invoke<{ queued: number }>("queue_capture_urls", {
         urls,
         fullPage: batchFull,
@@ -377,7 +404,11 @@ export default function App() {
   }
 
   async function handleImportFolder() {
-    const chosen = await open({ directory: true, multiple: false, title: "Select Folder of PNGs to Import" });
+    const chosen = await open({
+      directory: true,
+      multiple: false,
+      title: "Select Folder of PNGs to Import",
+    });
     if (!chosen || typeof chosen !== "string") return;
     setBusy(true);
     setErrorMsg(null);
@@ -508,8 +539,6 @@ export default function App() {
     setDedupeReport(null);
     setErrorMsg(null);
 
-    // Apply the visible result right away. Only the removed thumbnails leave the
-    // cache, so the rest of the grid does not reload.
     const removeIds = new Set(report.groups.flatMap((group) => group.remove));
     for (const id of removeIds) pendingRemovals.current.add(id);
     const visibleRemovals = screens.filter((screen) => removeIds.has(screen.id)).length;
@@ -542,455 +571,621 @@ export default function App() {
   }
 
   function toggleCompareId(id: number) {
-    setCompareIds((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
-    );
+    setCompareIds((prev) => {
+      const next = prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id];
+      if (next.length < 2) setComparing(false);
+      return next;
+    });
   }
+
+  const comparedScreens = useMemo(
+    () => screens.filter((s) => compareIds.includes(s.id)),
+    [screens, compareIds]
+  );
 
   return (
     <div className="app-shell">
       <header className="topbar">
         <div className="brand-group">
-          <strong>ScreenAtlas</strong>
-          <span className="pill">Local-first · Loopback only</span>
-          {appState?.library_root ? (
-            <span className="lib-path" title={appState.library_root}>
-              {appState.library_root}
-            </span>
-          ) : (
-            <span className="muted">No library open</span>
-          )}
-        </div>
-        <div className="topbar-actions">
-          <button onClick={() => handleChooseLibrary(false)} disabled={busy}>
-            Open Library
-          </button>
-          <button className="secondary" onClick={() => handleChooseLibrary(true)} disabled={busy}>
-            New Library
-          </button>
+          <div className="brand-mark">
+            <svg className="brand-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <rect x="2.5" y="2.5" width="6" height="6" rx="1" stroke="currentColor" strokeWidth="1.6" />
+              <rect x="11.5" y="2.5" width="6" height="6" rx="1" stroke="currentColor" strokeWidth="1.6" />
+              <rect x="2.5" y="11.5" width="6" height="6" rx="1" stroke="currentColor" strokeWidth="1.6" />
+              <rect x="11.5" y="11.5" width="6" height="6" rx="1" fill="currentColor" opacity="0.85" />
+            </svg>
+            <span>ScreenAtlas</span>
+          </div>
+
+          <span className="divider-v" aria-hidden="true" />
+
           <button
-            className="secondary"
-            onClick={handleRemoveDuplicates}
-            disabled={busy || !appState?.gallery_port}
+            type="button"
+            className="lib-switcher"
+            onClick={() => handleChooseLibrary(false)}
+            disabled={busy}
+            title={appState?.library_root || "Open existing ScreenAtlas library"}
           >
-            Remove Duplicates
+            <span className={`local-dot ${appState?.gallery_port ? "live" : ""}`} />
+            <span className="lib-name">{folderBasename(appState?.library_root)}</span>
+          </button>
+
+          <button
+            type="button"
+            className="ghost sm"
+            onClick={() => handleChooseLibrary(true)}
+            disabled={busy}
+            title="Initialize a new library folder"
+          >
+            + New
+          </button>
+        </div>
+
+        <div className="search-box">
+          <svg className="search-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.8" stroke="currentColor" strokeWidth="1.4" />
+            <path d="M10.7 10.7L14 14" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+          </svg>
+          <input
+            ref={searchInputRef}
+            type="search"
+            placeholder="Search apps, notes, URLs, tags…"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            disabled={!appState?.gallery_port}
+          />
+          {q && (
+            <button
+              type="button"
+              className="icon-clear"
+              onClick={() => setQ("")}
+              title="Clear search"
+            >
+              ✕
+            </button>
+          )}
+          {!q && <span className="kbd-hint">/</span>}
+          <button
+            type="button"
+            className={`fts-toggle ${fts ? "active" : ""}`}
+            onClick={() => setFts((prev) => !prev)}
+            title="Toggle SQLite FTS5 expression matching"
+            disabled={!appState?.gallery_port}
+          >
+            FTS5
+          </button>
+        </div>
+
+        <div className="topbar-actions">
+          <button
+            type="button"
+            className={captureOpen ? "active-pill" : ""}
+            onClick={() => setCaptureOpen((prev) => !prev)}
+            disabled={!appState?.gallery_port}
+          >
+            + Capture
           </button>
           <button
-            className="secondary"
+            type="button"
             onClick={handleImportFolder}
             disabled={busy || !appState?.gallery_port}
           >
-            Import PNG Folder
+            Import PNG
           </button>
           <button
-            className={appState?.capture_running ? "active-toggle" : "secondary"}
+            type="button"
+            onClick={handleRemoveDuplicates}
+            disabled={busy || !appState?.gallery_port}
+          >
+            Dedupe
+          </button>
+          <button
+            type="button"
+            className={`bridge-btn ${appState?.capture_running ? "on" : ""}`}
             onClick={handleToggleCapture}
             disabled={busy || !appState?.library_root}
+            title="Toggle loopback browser extension capture bridge"
           >
-            {appState?.capture_running ? "Capture Bridge: ON" : "Capture Bridge: OFF"}
+            <span className={`local-dot ${appState?.capture_running ? "live" : ""}`} />
+            <span className="mono">
+              {appState?.capture_running
+                ? `Bridge :${appState.capture_port}${bridge.queued ? ` (${bridge.queued})` : ""}`
+                : "Bridge OFF"}
+            </span>
           </button>
         </div>
       </header>
 
-      {errorMsg && <div className="banner error">{errorMsg}</div>}
-      {cleanupMsg && (
-        <div className="banner working" role="status" aria-live="polite">
-          <span className="spinner" aria-hidden="true" />
-          {cleanupMsg}
+      {(errorMsg || cleanupMsg || statusMsg) && (
+        <div className="banner-stack">
+          {errorMsg && (
+            <div className="banner error" role="alert">
+              <div className="banner-body">{errorMsg}</div>
+              <button type="button" className="icon-clear" onClick={() => setErrorMsg(null)}>
+                ✕
+              </button>
+            </div>
+          )}
+          {cleanupMsg && (
+            <div className="banner working" role="status" aria-live="polite">
+              <div className="banner-body">
+                <span className="spinner" aria-hidden="true" />
+                <span>{cleanupMsg}</span>
+              </div>
+            </div>
+          )}
+          {statusMsg && (
+            <div className="banner notice" role="status">
+              <div className="banner-body">{statusMsg}</div>
+              <button type="button" className="icon-clear" onClick={() => setStatusMsg(null)}>
+                ✕
+              </button>
+            </div>
+          )}
         </div>
       )}
-      {statusMsg && <div className="banner notice">{statusMsg}</div>}
 
       {!appState?.gallery_port ? (
-        <main className="empty-state">
-          <h2>Open or create a local ScreenAtlas library</h2>
-          <p>
-            All screenshots, metadata, and search stay on your machine. Nothing is uploaded or sent
-            to external services.
-          </p>
-          <div className="empty-actions">
-            <button onClick={() => handleChooseLibrary(false)}>Open Existing Library</button>
-            <button className="secondary" onClick={() => handleChooseLibrary(true)}>
-              Initialize New Library
-            </button>
+        <main className="empty-state-wrap">
+          <div className="empty-state">
+            <div className="empty-state-icon">
+              <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <rect x="2.5" y="2.5" width="6" height="6" rx="1" stroke="currentColor" strokeWidth="1.6" />
+                <rect x="11.5" y="2.5" width="6" height="6" rx="1" stroke="currentColor" strokeWidth="1.6" />
+                <rect x="2.5" y="11.5" width="6" height="6" rx="1" stroke="currentColor" strokeWidth="1.6" />
+                <rect x="11.5" y="11.5" width="6" height="6" rx="1" fill="currentColor" />
+              </svg>
+            </div>
+            <h2>Open or create a local ScreenAtlas library</h2>
+            <p>
+              All screenshots, metadata, and search stay on your machine over loopback. Nothing is
+              uploaded or sent to external services.
+            </p>
+            <div className="empty-actions">
+              <button type="button" className="primary" onClick={() => handleChooseLibrary(false)}>
+                Open Existing Library
+              </button>
+              <button type="button" onClick={() => handleChooseLibrary(true)}>
+                Initialize New Library
+              </button>
+            </div>
           </div>
         </main>
       ) : (
-        <main className="workspace">
-          <form className="filters-bar" onSubmit={handleOpenCaptureUrl}>
-            <input
-              type="text"
-              inputMode="url"
-              autoComplete="off"
-              spellCheck={false}
-              placeholder="example.com — opens in the built-in capture window"
-              value={captureUrl}
-              onChange={(e) => setCaptureUrl(e.target.value)}
-              style={{ minWidth: "260px", flex: 1 }}
-            />
-            <button type="submit" disabled={busy}>
-              Open URL
-            </button>
-            <button
-              type="button"
-              className="secondary"
-              onClick={() => handleCaptureWebview(false)}
-              disabled={busy || !captureWindowOpen}
-            >
-              Capture Viewport
-            </button>
-            <button
-              type="button"
-              className="secondary"
-              onClick={() => handleCaptureWebview(true)}
-              disabled={busy || !captureWindowOpen}
-            >
-              Capture Full Page
-            </button>
-          </form>
-
-          <section className="capture-panel">
-            <div className="capture-panel-head">
-              <strong>Batch capture</strong>
-              <span className={bridge.running ? "bridge-state on" : "bridge-state"}>
-                {bridge.running
-                  ? `Bridge ON · port ${bridge.port ?? appState?.capture_port} · ` +
-                    `${bridge.queued} queued · ${bridge.captures} received`
-                  : "Bridge OFF — turn it on, then send URLs"}
-              </span>
-            </div>
-            <form onSubmit={handleSendBatch} className="capture-form">
-              <textarea
-                rows={3}
-                spellCheck={false}
-                placeholder={"One URL per line\nexample.com/pricing\nexample.com/login"}
-                value={batchUrls}
-                onChange={(e) => setBatchUrls(e.target.value)}
-              />
-              <div className="filters-bar">
-                <select
-                  value={batchFull ? "full" : "viewport"}
-                  onChange={(e) => setBatchFull(e.target.value === "full")}
-                >
-                  <option value="viewport">Viewport</option>
-                  <option value="full">Full page</option>
-                </select>
-                <input
-                  placeholder="Tags (comma-separated)"
-                  value={batchTags}
-                  onChange={(e) => setBatchTags(e.target.value)}
-                />
-                <input
-                  placeholder="Notes for every capture"
-                  value={batchNotes}
-                  onChange={(e) => setBatchNotes(e.target.value)}
-                />
-                <button type="submit" disabled={busy || !bridge.running}>
-                  Send to extension
-                </button>
-              </div>
-            </form>
-            <p className="fine">
-              Open the ScreenAtlas extension popup and click <strong>Capture queue</strong> to
-              capture these URLs. Any number of URLs works because the extension opens three
-              tabs at a time, shows progress, and resumes after a closed popup. If the bridge
-              port above is not 8766, enter that port in the popup's Bridge field.
-              Page metadata fills any blank app, screen, platform, notes, and tag fields.
-            </p>
-          </section>
-
-          <section className="filters-bar">
-            <input
-              type="search"
-              placeholder="Search metadata and notes..."
-              value={q}
-              onChange={(e) => setQ(e.target.value)}
-            />
-            <label className="inline-check">
-              <input type="checkbox" checked={fts} onChange={(e) => setFts(e.target.checked)} />
-              FTS5
-            </label>
-            <select value={appFilter} onChange={(e) => setAppFilter(e.target.value)}>
-              <option value="">All apps</option>
-              {facets.apps.map((v) => (
-                <option key={v} value={v}>
-                  {v}
-                </option>
-              ))}
-            </select>
-            <select value={platformFilter} onChange={(e) => setPlatformFilter(e.target.value)}>
-              <option value="">All platforms</option>
-              {facets.platforms.map((v) => (
-                <option key={v} value={v}>
-                  {v}
-                </option>
-              ))}
-            </select>
-            <select value={flowFilter} onChange={(e) => setFlowFilter(e.target.value)}>
-              <option value="">All flows</option>
-              {facets.flows.map((v) => (
-                <option key={v} value={v}>
-                  {v}
-                </option>
-              ))}
-            </select>
-            <select value={tagFilter} onChange={(e) => setTagFilter(e.target.value)}>
-              <option value="">All tags</option>
-              {facets.tags.map((v) => (
-                <option key={v} value={v}>
-                  {v}
-                </option>
-              ))}
-            </select>
-            <button
-              className="secondary"
-              onClick={() => refreshScreens()}
-              disabled={busy}
-            >
-              Refresh
-            </button>
-            <button
-              className="secondary"
-              onClick={() => {
-                setQ("");
-                setFts(false);
-                setAppFilter("");
-                setPlatformFilter("");
-                setFlowFilter("");
-                setTagFilter("");
+        <div className="studio-body">
+          {sidebarOpen && (
+            <Sidebar
+              facets={facets}
+              total={total}
+              shownCount={screens.length}
+              hasActiveFilters={hasActiveFilters}
+              appFilter={appFilter}
+              platformFilter={platformFilter}
+              flowFilter={flowFilter}
+              tagFilter={tagFilter}
+              compareCount={compareIds.length}
+              comparing={comparing}
+              onSelectApp={(val) => {
+                setAppFilter(val);
+                setComparing(false);
               }}
-            >
-              Reset
-            </button>
-            {compareIds.length >= 2 && (
-              <button onClick={() => setComparing((c) => !c)}>
-                {comparing ? "Exit Compare" : `Compare (${compareIds.length})`}
-              </button>
+              onSelectPlatform={(val) => {
+                setPlatformFilter(val);
+                setComparing(false);
+              }}
+              onSelectFlow={(val) => {
+                setFlowFilter(val);
+                setComparing(false);
+              }}
+              onSelectTag={(val) => {
+                setTagFilter(val);
+                setComparing(false);
+              }}
+              onResetFilters={resetFilters}
+              onToggleCompare={() => setComparing((c) => !c)}
+              onClearCompare={() => {
+                setCompareIds([]);
+                setComparing(false);
+              }}
+            />
+          )}
+
+          <main className="main-pane">
+            {captureOpen && (
+              <CaptureDrawer
+                appState={appState}
+                bridge={bridge}
+                busy={busy}
+                captureUrl={captureUrl}
+                captureWindowOpen={captureWindowOpen}
+                batchUrls={batchUrls}
+                batchFull={batchFull}
+                batchTags={batchTags}
+                batchNotes={batchNotes}
+                onCaptureUrlChange={setCaptureUrl}
+                onOpenCaptureUrl={handleOpenCaptureUrl}
+                onCaptureWebview={handleCaptureWebview}
+                onBatchUrlsChange={setBatchUrls}
+                onBatchFullChange={setBatchFull}
+                onBatchTagsChange={setBatchTags}
+                onBatchNotesChange={setBatchNotes}
+                onSendBatch={handleSendBatch}
+                onToggleBridge={handleToggleCapture}
+                onClose={() => setCaptureOpen(false)}
+              />
             )}
-            <span className="muted count-label">
-              {screens.length} of {total}
-            </span>
-          </section>
 
-          {comparing && compareIds.length >= 2 ? (
-            <section className="compare-grid">
-              {screens
-                .filter((s) => compareIds.includes(s.id))
-                .map((s) => (
-                  <div key={s.id} className="compare-card">
-                    <div className="compare-header">
-                      <strong>
-                        #{s.id} {s.app || "Untitled"} {s.screen ? `· ${s.screen}` : ""}
-                      </strong>
-                      <button className="secondary" onClick={() => toggleCompareId(s.id)}>
-                        Remove
+            <div className="workspace-toolbar">
+              <div className="toolbar-left">
+                <button
+                  type="button"
+                  className="sm ghost"
+                  onClick={() => setSidebarOpen((openState) => !openState)}
+                  title={sidebarOpen ? "Hide sidebar" : "Show sidebar"}
+                >
+                  {sidebarOpen ? "◧ Hide" : "◧ Facets"}
+                </button>
+                <span className="divider-v" aria-hidden="true" />
+                {!hasActiveFilters ? (
+                  <span className="muted" style={{ fontSize: "12px" }}>
+                    All screenshots
+                  </span>
+                ) : (
+                  <>
+                    {platformFilter && (
+                      <button
+                        type="button"
+                        className="active-chip"
+                        onClick={() => setPlatformFilter("")}
+                      >
+                        Platform: {platformFilter} ✕
                       </button>
-                    </div>
-                    <ScreenThumb
-                      id={s.id}
-                      label={s.screen || s.relative_path}
-                      cache={imageCache}
-                      onLoad={loadImage}
-                    />
-                    <div className="compare-meta">
-                      <div>Platform: {s.platform || "—"} · Flow: {s.flow || "—"}</div>
-                      <div>Tags: {s.tags.length ? s.tags.join(", ") : "—"}</div>
-                      <div>Notes: {s.notes || "—"}</div>
-                    </div>
-                  </div>
-                ))}
-            </section>
-          ) : (
-            <div className="content-split">
-              <section className="grid">
-                {screens.slice(0, visibleCount).map((s) => (
-                  <div
-                    key={s.id}
-                    className={`card ${selectedId === s.id ? "selected" : ""}`}
-                    onClick={() => setSelectedId(s.id)}
+                    )}
+                    {appFilter && (
+                      <button
+                        type="button"
+                        className="active-chip"
+                        onClick={() => setAppFilter("")}
+                      >
+                        App: {appFilter} ✕
+                      </button>
+                    )}
+                    {flowFilter && (
+                      <button
+                        type="button"
+                        className="active-chip"
+                        onClick={() => setFlowFilter("")}
+                      >
+                        Flow: {flowFilter} ✕
+                      </button>
+                    )}
+                    {tagFilter && (
+                      <button
+                        type="button"
+                        className="active-chip"
+                        onClick={() => setTagFilter("")}
+                      >
+                        Tag: {tagFilter} ✕
+                      </button>
+                    )}
+                    {q.trim() && (
+                      <button type="button" className="active-chip" onClick={() => setQ("")}>
+                        “{q.trim()}” ✕
+                      </button>
+                    )}
+                    {fts && (
+                      <button type="button" className="active-chip" onClick={() => setFts(false)}>
+                        FTS5 ✕
+                      </button>
+                    )}
+                    <button type="button" className="sm ghost" onClick={resetFilters}>
+                      Clear all
+                    </button>
+                  </>
+                )}
+              </div>
+
+              <div className="toolbar-right">
+                {compareIds.length >= 2 && (
+                  <button
+                    type="button"
+                    className={`sm ${comparing ? "accent" : "active-pill"}`}
+                    onClick={() => setComparing((c) => !c)}
                   >
-                    <ScreenThumb
-                      id={s.id}
-                      label={s.screen || s.relative_path}
-                      cache={imageCache}
-                      onLoad={loadImage}
-                    />
-                    <div className="card-meta">
-                      <div className="card-title-row">
-                        <strong>{s.app || `Screenshot #${s.id}`}</strong>
-                        <input
-                          type="checkbox"
-                          title="Select for comparison"
-                          checked={compareIds.includes(s.id)}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={() => toggleCompareId(s.id)}
-                        />
-                      </div>
-                      <div className="muted">
-                        {[s.screen, s.platform, s.flow].filter(Boolean).join(" · ") || s.relative_path}
-                      </div>
-                      {s.tags.length > 0 && (
-                        <div className="tag-row">
-                          {s.tags.map((t) => (
-                            <span key={t} className="tag">
-                              {t}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                ))}
-                {visibleCount < screens.length && (
-                  <div className="grid-sentinel" ref={gridSentinel}>
-                    <button
-                      className="secondary"
-                      onClick={() => setVisibleCount((count) => count + PAGE_SIZE)}
-                    >
-                      Load more ({screens.length - visibleCount} left)
-                    </button>
-                  </div>
+                    {comparing ? "Exit Compare" : `Compare (${compareIds.length})`}
+                  </button>
                 )}
-                {screens.length === 0 && (
-                  <div className="muted empty-grid">
-                    No screenshots match. Use <strong>Import PNG Folder</strong> or the browser
-                    capture bridge to add screenshots.
-                  </div>
-                )}
-              </section>
 
-              {selectedScreen && (
-                <aside className="detail-panel">
-                  <div className="detail-header">
-                    <h3>Screenshot #{selectedScreen.id}</h3>
-                    <div className="detail-actions">
-                      <button className="danger" onClick={handleDeleteScreen} disabled={busy}>
-                        Delete
-                      </button>
-                      <button className="secondary" onClick={() => setSelectedId(null)}>
-                        Close
+                {!comparing && (
+                  <div className="segmented" role="group" aria-label="Grid density">
+                    <button
+                      type="button"
+                      className={density === "compact" ? "active" : ""}
+                      onClick={() => setDensity("compact")}
+                    >
+                      S
+                    </button>
+                    <button
+                      type="button"
+                      className={density === "standard" ? "active" : ""}
+                      onClick={() => setDensity("standard")}
+                    >
+                      M
+                    </button>
+                    <button
+                      type="button"
+                      className={density === "large" ? "active" : ""}
+                      onClick={() => setDensity("large")}
+                    >
+                      L
+                    </button>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  className="sm"
+                  onClick={() => refreshScreens()}
+                  disabled={busy}
+                >
+                  Refresh
+                </button>
+                <span className="count-label">
+                  {screens.length}/{total}
+                </span>
+              </div>
+            </div>
+
+            <div className="canvas-scroll">
+              {comparing && comparedScreens.length >= 2 ? (
+                <section className="compare-workspace" aria-label="Reference comparison">
+                  <div className="compare-banner">
+                    <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                      <strong>Comparing {comparedScreens.length} references</strong>
+                      <span className="subtle" style={{ fontSize: "12px" }}>
+                        Click any preview to inspect full width
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                      <div className="segmented">
+                        <button
+                          type="button"
+                          className={!compareFit ? "active" : ""}
+                          onClick={() => setCompareFit(false)}
+                        >
+                          Scroll Top
+                        </button>
+                        <button
+                          type="button"
+                          className={compareFit ? "active" : ""}
+                          onClick={() => setCompareFit(true)}
+                        >
+                          Fit
+                        </button>
+                      </div>
+                      <button type="button" className="sm" onClick={() => setComparing(false)}>
+                        Back to Grid
                       </button>
                     </div>
                   </div>
-                  <ScreenThumb
-                    id={selectedScreen.id}
-                    label={selectedScreen.screen || selectedScreen.relative_path}
-                    cache={imageCache}
-                    onLoad={loadImage}
-                  />
-                  <div className="muted small-meta">
-                    {selectedScreen.width}×{selectedScreen.height} px · {selectedScreen.relative_path}
+
+                  <div className="compare-grid">
+                    {comparedScreens.map((s) => (
+                      <article key={s.id} className="compare-card">
+                        <div className="compare-header">
+                          <div style={{ display: "flex", alignItems: "center", gap: "6px", minWidth: 0 }}>
+                            <span className="tag mono">#{s.id}</span>
+                            <strong style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {s.app || "Untitled"}
+                              {s.screen ? ` · ${s.screen}` : ""}
+                            </strong>
+                          </div>
+                          <div style={{ display: "flex", gap: "4px" }}>
+                            <button
+                              type="button"
+                              className="sm ghost"
+                              onClick={() => {
+                                setSelectedId(s.id);
+                                setLightboxOpen(true);
+                              }}
+                            >
+                              Expand
+                            </button>
+                            <button
+                              type="button"
+                              className="sm"
+                              onClick={() => toggleCompareId(s.id)}
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        </div>
+
+                        <div
+                          className={`compare-stage ${compareFit ? "fit" : ""}`}
+                          onClick={() => {
+                            setSelectedId(s.id);
+                            setLightboxOpen(true);
+                          }}
+                        >
+                          <ScreenThumb
+                            id={s.id}
+                            label={s.screen || s.relative_path}
+                            cache={imageCache}
+                            onLoad={loadImage}
+                          />
+                        </div>
+
+                        <dl className="compare-meta">
+                          <dt>Platform</dt>
+                          <dd>{s.platform || "—"}</dd>
+                          <dt>Flow</dt>
+                          <dd>{s.flow || "—"}</dd>
+                          <dt>Size</dt>
+                          <dd className="mono">{formatDimensions(s.width, s.height)} px</dd>
+                          <dt>Tags</dt>
+                          <dd>{s.tags.length ? s.tags.join(", ") : "—"}</dd>
+                          <dt>Notes</dt>
+                          <dd>{s.notes || "—"}</dd>
+                        </dl>
+                      </article>
+                    ))}
                   </div>
-                  <form onSubmit={handleSaveMetadata} className="edit-form">
-                    <label>
-                      App
-                      <input
-                        value={editForm.app}
-                        onChange={(e) => setEditForm({ ...editForm, app: e.target.value })}
-                      />
-                    </label>
-                    <label>
-                      Screen
-                      <input
-                        value={editForm.screen}
-                        onChange={(e) => setEditForm({ ...editForm, screen: e.target.value })}
-                      />
-                    </label>
-                    <label>
-                      Platform
-                      <input
-                        value={editForm.platform}
-                        onChange={(e) => setEditForm({ ...editForm, platform: e.target.value })}
-                      />
-                    </label>
-                    <label>
-                      Flow
-                      <input
-                        value={editForm.flow}
-                        onChange={(e) => setEditForm({ ...editForm, flow: e.target.value })}
-                      />
-                    </label>
-                    <label>
-                      Tags (comma-separated)
-                      <input
-                        value={editForm.tags}
-                        onChange={(e) => setEditForm({ ...editForm, tags: e.target.value })}
-                      />
-                    </label>
-                    <label>
-                      Source URL
-                      <input
-                        value={editForm.source_url}
-                        onChange={(e) => setEditForm({ ...editForm, source_url: e.target.value })}
-                      />
-                    </label>
-                    <label>
-                      Notes
-                      <textarea
-                        value={editForm.notes}
-                        onChange={(e) => setEditForm({ ...editForm, notes: e.target.value })}
-                      />
-                    </label>
-                    <button type="submit" disabled={busy}>
-                      Save Metadata
-                    </button>
-                  </form>
-                </aside>
+                </section>
+              ) : (
+                <section className={`grid ${density === "standard" ? "" : density}`}>
+                  {screens.slice(0, visibleCount).map((s) => {
+                    const checked = compareIds.includes(s.id);
+                    const host = extractHost(s.provenance?.[0]?.source_url);
+                    const subtitle =
+                      [s.screen, s.platform, s.flow].filter(Boolean).join(" · ") ||
+                      host ||
+                      s.relative_path;
+                    const visibleTags = s.tags.slice(0, 3);
+                    const extraTags = s.tags.length - visibleTags.length;
+                    const tall = isTallCapture(s.width, s.height);
+
+                    return (
+                      <article
+                        key={s.id}
+                        className={`card ${selectedId === s.id ? "selected" : ""}`}
+                        onClick={() => setSelectedId(s.id)}
+                        onDoubleClick={() => {
+                          setSelectedId(s.id);
+                          setLightboxOpen(true);
+                        }}
+                      >
+                        <div className="card-stage">
+                          <ScreenThumb
+                            id={s.id}
+                            label={s.screen || s.relative_path}
+                            cache={imageCache}
+                            onLoad={loadImage}
+                          />
+                          <span className="card-badge-id">#{s.id}</span>
+                          <label
+                            className={`card-compare-check ${checked ? "checked" : ""}`}
+                            title="Select for comparison"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleCompareId(s.id)}
+                            />
+                            {checked ? "✓" : ""}
+                          </label>
+                          {s.width && s.height && (
+                            <span className="card-dim-badge">
+                              {tall ? "FULL · " : ""}
+                              {formatDimensions(s.width, s.height)}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="card-meta">
+                          <div className="card-title-row">
+                            <span className="card-title">{s.app || `Screenshot #${s.id}`}</span>
+                          </div>
+                          <div className="card-sub" title={subtitle}>
+                            {subtitle}
+                          </div>
+                          {visibleTags.length > 0 && (
+                            <div className="tag-row">
+                              {visibleTags.map((t) => (
+                                <span key={t} className="tag">
+                                  {t}
+                                </span>
+                              ))}
+                              {extraTags > 0 && <span className="tag mono">+{extraTags}</span>}
+                            </div>
+                          )}
+                        </div>
+                      </article>
+                    );
+                  })}
+
+                  {visibleCount < screens.length && (
+                    <div className="grid-sentinel" ref={gridSentinel}>
+                      <button
+                        type="button"
+                        onClick={() => setVisibleCount((count) => count + PAGE_SIZE)}
+                      >
+                        Load more ({screens.length - visibleCount} remaining)
+                      </button>
+                    </div>
+                  )}
+
+                  {screens.length === 0 && (
+                    <div className="empty-grid">
+                      No screenshots match the current filters. Use <strong>+ Capture</strong> or{" "}
+                      <strong>Import PNG</strong> to add references.
+                    </div>
+                  )}
+                </section>
               )}
             </div>
+          </main>
+
+          {selectedScreen && !comparing && (
+            <InspectorPanel
+              screen={selectedScreen}
+              editForm={editForm}
+              imageCache={imageCache}
+              busy={busy}
+              isCompared={compareIds.includes(selectedScreen.id)}
+              hasPrev={hasPrev}
+              hasNext={hasNext}
+              onLoadImage={loadImage}
+              onChangeForm={setEditForm}
+              onSave={handleSaveMetadata}
+              onDelete={handleDeleteScreen}
+              onToggleCompare={toggleCompareId}
+              onPrev={() => {
+                const prev = stepSelection(orderedIds, selectedId, -1);
+                if (prev !== null) setSelectedId(prev);
+              }}
+              onNext={() => {
+                const next = stepSelection(orderedIds, selectedId, 1);
+                if (next !== null) setSelectedId(next);
+              }}
+              onExpand={() => setLightboxOpen(true)}
+              onClose={() => setSelectedId(null)}
+            />
           )}
-        </main>
+        </div>
+      )}
+
+      {lightboxOpen && selectedScreen && (
+        <LightboxModal
+          screen={selectedScreen}
+          imageCache={imageCache}
+          isCompared={compareIds.includes(selectedScreen.id)}
+          hasPrev={hasPrev}
+          hasNext={hasNext}
+          onLoadImage={loadImage}
+          onToggleCompare={toggleCompareId}
+          onPrev={() => {
+            const prev = stepSelection(orderedIds, selectedId, -1);
+            if (prev !== null) setSelectedId(prev);
+          }}
+          onNext={() => {
+            const next = stepSelection(orderedIds, selectedId, 1);
+            if (next !== null) setSelectedId(next);
+          }}
+          onClose={() => setLightboxOpen(false)}
+        />
       )}
 
       {dedupeReport && (
-        <div
-          className="modal-backdrop"
-          role="presentation"
-          onClick={(event) => {
-            if (event.target === event.currentTarget) {
-              setDedupeReport(null);
-              setStatusMsg("Duplicate removal cancelled.");
-            }
+        <DedupeModal
+          report={dedupeReport}
+          onCancel={() => {
+            setDedupeReport(null);
+            setStatusMsg("Duplicate removal cancelled.");
           }}
-        >
-          <div className="modal" role="dialog" aria-modal="true" aria-labelledby="dedupe-title">
-            <div className="modal-head">
-              <h2 id="dedupe-title">Remove duplicates</h2>
-              <p className="muted">
-                {dedupeReport.duplicates} screenshot(s) across {dedupeReport.groups.length} source
-                URL(s) will be deleted. The oldest capture of each URL is kept.
-              </p>
-            </div>
-            <ul className="dup-list">
-              {dedupeReport.groups.map((group) => (
-                <li key={group.source_url} className="dup-group">
-                  <span className="dup-url" title={group.source_url}>
-                    {group.source_url}
-                  </span>
-                  <span className="dup-ids">
-                    <span className="pill keep">keep #{group.keep}</span>
-                    <span className="pill remove">remove #{group.remove.join(", #")}</span>
-                  </span>
-                </li>
-              ))}
-            </ul>
-            <div className="modal-actions">
-              <button
-                className="secondary"
-                onClick={() => {
-                  setDedupeReport(null);
-                  setStatusMsg("Duplicate removal cancelled.");
-                }}
-                autoFocus
-              >
-                Cancel
-              </button>
-              <button className="danger" onClick={confirmDuplicateRemoval}>
-                Delete {dedupeReport.duplicates} duplicate(s)
-              </button>
-            </div>
-          </div>
-        </div>
+          onConfirm={confirmDuplicateRemoval}
+        />
       )}
     </div>
   );

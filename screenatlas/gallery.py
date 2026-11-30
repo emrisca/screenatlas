@@ -40,35 +40,39 @@ PAGE = Template("""<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>$title — ScreenAtlas</title>
 <style>
-:root { color-scheme: light dark; }
+:root { color-scheme: dark; }
 * { box-sizing: border-box; }
-body { font-family: system-ui, sans-serif; margin: 0 auto; max-width: 1100px; padding: 1rem 1.25rem 3rem; line-height: 1.45; }
-a { color: inherit; }
-header { display: flex; flex-wrap: wrap; gap: .75rem; align-items: baseline; border-bottom: 1px solid #8884; padding-bottom: .75rem; margin-bottom: 1.25rem; }
-header a.brand { font-weight: 700; text-decoration: none; font-size: 1.2rem; }
-.muted { color: #777; }
-form.filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: .6rem 1rem; align-items: end; padding: 1rem; border: 1px solid #8884; border-radius: .5rem; margin-bottom: 1rem; }
-label { display: flex; flex-direction: column; gap: .2rem; font-size: .85rem; }
-input, textarea, button { font: inherit; padding: .35rem .5rem; border-radius: .3rem; border: 1px solid #8888; background: transparent; color: inherit; }
-button { cursor: pointer; background: #2b6cb0; border-color: #2b6cb0; color: #fff; }
-.actions { display: flex; gap: .5rem; align-items: center; }
-.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 1rem; }
-.card { border: 1px solid #8884; border-radius: .5rem; overflow: hidden; text-decoration: none; display: flex; flex-direction: column; }
-.card img { width: 100%; height: 140px; object-fit: cover; background: #8882; display: block; }
-.card .meta { padding: .5rem .65rem; font-size: .85rem; }
-.card .meta strong { display: block; }
-.panel { border: 1px solid #8884; border-radius: .5rem; padding: 1rem; margin-bottom: 1rem; }
-.detail { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 1.5rem; }
-.detail img { width: 100%; height: auto; border-radius: .5rem; border: 1px solid #8884; }
-table { border-collapse: collapse; width: 100%; font-size: .9rem; }
-th, td { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid #8883; vertical-align: top; }
-th { width: 7rem; color: #777; font-weight: 600; }
+body { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif; font-size: 13.5px; margin: 0 auto; max-width: 1320px; padding: 1rem 1.5rem 3rem; line-height: 1.45; background: #09090b; color: #f4f4f5; -webkit-font-smoothing: antialiased; }
+a { color: inherit; text-decoration: none; }
+a:hover { color: #ffffff; }
+header { display: flex; flex-wrap: wrap; gap: .75rem; align-items: baseline; border-bottom: 1px solid rgba(255,255,255,.08); padding-bottom: .85rem; margin-bottom: 1.15rem; }
+header a.brand { font-weight: 650; text-decoration: none; font-size: 1.05rem; letter-spacing: -.01em; color: #f4f4f5; }
+.muted { color: #a1a1aa; }
+form.filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: .65rem .85rem; align-items: end; padding: .9rem 1rem; border: 1px solid rgba(255,255,255,.08); border-radius: 6px; background: #101013; margin-bottom: 1.15rem; }
+label { display: flex; flex-direction: column; gap: .25rem; font-size: .78rem; color: #a1a1aa; font-weight: 500; }
+input, textarea, button { font: inherit; font-size: .85rem; padding: .4rem .6rem; border-radius: 4px; border: 1px solid rgba(255,255,255,.12); background: #0d0d10; color: #f4f4f5; outline: none; }
+input:focus, textarea:focus { border-color: rgba(94,106,210,.55); }
+button { cursor: pointer; background: #f4f4f5; border-color: #f4f4f5; color: #09090b; font-weight: 600; }
+button:hover { background: #ffffff; }
+.actions { display: flex; gap: .65rem; align-items: center; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: .9rem; }
+.card { border: 1px solid rgba(255,255,255,.08); border-radius: 6px; overflow: hidden; text-decoration: none; display: flex; flex-direction: column; background: #101013; transition: border-color .12s ease, background-color .12s ease; }
+.card:hover { border-color: rgba(255,255,255,.22); background: #151519; }
+.card img { width: 100%; height: 150px; object-fit: cover; object-position: top center; background: #050507; border-bottom: 1px solid rgba(255,255,255,.08); display: block; }
+.card .meta { padding: .6rem .75rem; font-size: .82rem; display: flex; flex-direction: column; gap: .18rem; }
+.card .meta strong { display: block; color: #f4f4f5; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.panel { border: 1px solid rgba(255,255,255,.08); border-radius: 6px; padding: 1rem; margin-bottom: 1rem; background: #101013; }
+.detail { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 1.5rem; align-items: start; }
+.detail img { width: 100%; height: auto; border-radius: 6px; border: 1px solid rgba(255,255,255,.1); background: #050507; }
+table { border-collapse: collapse; width: 100%; font-size: .85rem; }
+th, td { text-align: left; padding: .45rem .55rem; border-bottom: 1px solid rgba(255,255,255,.07); vertical-align: top; word-break: break-word; }
+th { width: 7.5rem; color: #71717a; font-weight: 550; }
 textarea { min-height: 5rem; resize: vertical; }
-.notice { background: #2b6cb022; border: 1px solid #2b6cb066; padding: .6rem .8rem; border-radius: .4rem; margin-bottom: 1rem; }
-.error { background: #c5303022; border: 1px solid #c5303066; padding: .6rem .8rem; border-radius: .4rem; margin-bottom: 1rem; }
+.notice { background: rgba(94,106,210,.14); border: 1px solid rgba(94,106,210,.38); color: #d4d8ff; padding: .6rem .85rem; border-radius: 5px; margin-bottom: 1rem; }
+.error { background: rgba(239,68,68,.14); border: 1px solid rgba(248,113,113,.38); color: #fecaca; padding: .6rem .85rem; border-radius: 5px; margin-bottom: 1rem; }
 .results { width: 100%; }
 .import-results { display: grid; gap: .2rem; }
-.import-row { display: flex; gap: .75rem; padding: .3rem 0; border-bottom: 1px solid #8883; font-size: .9rem; }
+.import-row { display: flex; gap: .75rem; padding: .35rem 0; border-bottom: 1px solid rgba(255,255,255,.07); font-size: .85rem; }
 .import-row strong { min-width: 5.5rem; }
 .import-row span:last-child { margin-left: auto; text-align: right; }
 @media (max-width: 760px) { .detail { grid-template-columns: 1fr; } }
