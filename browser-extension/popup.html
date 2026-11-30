@@ -11,8 +11,10 @@
   p { margin: .5rem 0; }
   hr { border: 0; border-top: 1px solid #8884; margin: 1rem 0 .25rem; }
   label { display: flex; flex-direction: column; gap: .2rem; margin-bottom: .5rem; }
+  label.inline { flex-direction: row; align-items: center; gap: .45rem; font-size: 12px; cursor: pointer; }
   input, textarea, select, button { font: inherit; padding: .35rem .5rem; border-radius: .3rem;
     border: 1px solid #8888; background: transparent; color: inherit; }
+  input[type="checkbox"] { padding: 0; }
   button { cursor: pointer; background: #2b6cb0; border-color: #2b6cb0; color: #fff; }
   button.secondary { background: transparent; color: inherit; border-color: #8888; }
   button:disabled { opacity: .55; cursor: default; }
@@ -60,12 +62,8 @@
 
 <hr>
 <h2>Collect from URLs</h2>
-<p class="fine">Each URL opens in a background tab, is captured with the debugging protocol,
-and then the tab closes. Keep this popup open while it runs. The tags and notes above apply
-to every capture. Any number of URLs is accepted; pages are captured a few at a time, so only
-three background tabs are open even for a long list. Progress is stored by the local bridge, so if
-this popup closes or the browser slows down, reopen it and click Resume to continue where it stopped.
-Sending a list replaces the previous batch, including one queued by the desktop app.</p>
+<p class="fine">Batch capture runs in the extension background worker (3 workers at a time), so you
+can close this popup without interrupting progress. Progress is saved on the local bridge.</p>
 <label>URLs (one per line)
   <textarea id="urls" rows="3" spellcheck="false"
     placeholder="https://example.com/pricing&#10;https://example.com/login"></textarea>
@@ -75,6 +73,10 @@ Sending a list replaces the previous batch, including one queued by the desktop 
     <option value="viewport">Viewport (visible area)</option>
     <option value="full">Full page</option>
   </select>
+</label>
+<label class="inline">
+  <input id="skip-existing" type="checkbox" checked>
+  Skip URLs already in library
 </label>
 <div class="row">
   <button id="collect">Collect URLs</button>
@@ -86,9 +88,8 @@ Sending a list replaces the previous batch, including one queued by the desktop 
 </div>
 <div id="progress" role="log" aria-live="polite"></div>
 
-<p class="fine">Only the tab you capture, or tabs this popup opens for your URL list, are sent to the
-local bridge. No cookies, passwords, history, or page storage are read. Debugger-based capture
-shows a browser banner while it runs.</p>
+<p class="fine">Only the tab you capture, or background tabs opened for your URL list, are sent to the
+local bridge as PNG bytes. No cookies, passwords, history, or storage are read.</p>
 <script src="popup.js"></script>
 </body>
 </html>

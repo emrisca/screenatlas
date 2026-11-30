@@ -122,54 +122,60 @@ def import_png(root, source):
     return _import_png_data(root, data)
 
 
-def _import_png_data(root, data):
+def _import_png_data(root, data, db=None):
     digest = hashlib.sha256(data).hexdigest()
     relative_path = Path("screens") / f"{digest}.png"
 
-    with closing(_open_writable_catalog(root)) as db:
-        db.execute("PRAGMA foreign_keys = ON")
-        version = db.execute("PRAGMA user_version").fetchone()[0]
-        if db.execute("SELECT 1 FROM screenshots WHERE sha256 = ?", (digest,)).fetchone():
-            return False
+    if db is not None:
+        return _import_png_data_with_db(root, data, digest, relative_path, db)
+    with closing(_open_writable_catalog(root)) as owned_db:
+        return _import_png_data_with_db(root, data, digest, relative_path, owned_db)
 
-        screens = root / relative_path.parent
+
+def _import_png_data_with_db(root, data, digest, relative_path, db):
+    db.execute("PRAGMA foreign_keys = ON")
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if db.execute("SELECT 1 FROM screenshots WHERE sha256 = ?", (digest,)).fetchone():
+        return False
+
+    screens = root / relative_path.parent
+    try:
+        mode = screens.lstat().st_mode
+    except FileNotFoundError:
         try:
+            screens.mkdir()
+        except FileExistsError:
             mode = screens.lstat().st_mode
-        except FileNotFoundError:
-            try:
-                screens.mkdir()
-            except FileExistsError:
-                mode = screens.lstat().st_mode
-                if not stat.S_ISDIR(mode) or stat.S_ISLNK(mode):
-                    raise ValueError(f"image directory must be a regular directory: {screens}")
-        else:
             if not stat.S_ISDIR(mode) or stat.S_ISLNK(mode):
                 raise ValueError(f"image directory must be a regular directory: {screens}")
+    else:
+        if not stat.S_ISDIR(mode) or stat.S_ISLNK(mode):
+            raise ValueError(f"image directory must be a regular directory: {screens}")
 
-        target = root / relative_path
-        staged_path = _stage_image(screens, data)
+    target = root / relative_path
+    staged_path = _stage_image(screens, data)
+    try:
         try:
+            _publish_image(staged_path, target)
+        except FileExistsError:
             try:
-                _publish_image(staged_path, target)
-            except FileExistsError:
-                try:
-                    matches_target = target.read_bytes() == data
-                except OSError:
-                    matches_target = False
-                if not matches_target:
-                    raise ValueError(f"image path is already occupied: {target}") from None
-            with db:
-                cursor = db.execute(
-                    "INSERT OR IGNORE INTO screenshots (relative_path, sha256) VALUES (?, ?)",
-                    (relative_path.as_posix(), digest),
-                )
-                if cursor.rowcount == 1 and version == 2:
-                    width, height = struct.unpack(">II", data[16:24])
-                    db.execute("INSERT INTO screenshot_metadata (screenshot_id, width, height, file_type) VALUES (?, ?, ?, ?)",
-                               (cursor.lastrowid, width, height, "PNG"))
-                return cursor.rowcount == 1
-        finally:
-            staged_path.unlink(missing_ok=True)
+                matches_target = target.read_bytes() == data
+            except OSError:
+                matches_target = False
+            if not matches_target:
+                raise ValueError(f"image path is already occupied: {target}") from None
+        with db:
+            cursor = db.execute(
+                "INSERT OR IGNORE INTO screenshots (relative_path, sha256) VALUES (?, ?)",
+                (relative_path.as_posix(), digest),
+            )
+            if cursor.rowcount == 1 and version == 2:
+                width, height = struct.unpack(">II", data[16:24])
+                db.execute("INSERT INTO screenshot_metadata (screenshot_id, width, height, file_type) VALUES (?, ?, ?, ?)",
+                           (cursor.lastrowid, width, height, "PNG"))
+            return cursor.rowcount == 1
+    finally:
+        staged_path.unlink(missing_ok=True)
 
 
 def _is_reparse_or_link(info):

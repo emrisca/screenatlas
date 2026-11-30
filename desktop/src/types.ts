@@ -80,3 +80,24 @@ export interface EditFormState {
 
 export type GridDensity = "compact" | "standard" | "large";
 export type PreviewMode = "scroll" | "fit";
+
+export interface CollectItemResult {
+  url: string;
+  status: string;
+  id?: number | null;
+  error?: string | null;
+}
+
+export interface CollectProgress {
+  running: boolean;
+  total: number;
+  processed: number;
+  saved: number;
+  skipped_existing: number;
+  duplicates: number;
+  failed: number;
+  stopped: boolean;
+  last_url?: string | null;
+  error?: string | null;
+  items?: CollectItemResult[];
+}

@@ -48,7 +48,7 @@ The suite creates temporary libraries and loopback servers. It does not need a r
 
 - Keep the library local-first. Core functionality must make no outbound network requests and must not upload screenshots, metadata, or settings.
 - Loopback servers bind `127.0.0.1`, validate the `Host` header, and never use catalog paths as filesystem paths. Images are read only through the managed `screens/<sha256>.png` convention.
-- Do not widen browser-extension permissions. The manifest intentionally requests only `activeTab`, `debugger`, and `http://127.0.0.1/*`, with no content scripts, service worker, or stored data.
+- Do not widen browser-extension permissions. The manifest intentionally requests only `activeTab`, `debugger`, and `http://127.0.0.1/*`, with no content scripts or persistent stored data (`background.js` handles user-triggered batches only).
 - Treat capture tokens, settings, and provenance as user data. Do not log them.
 - Keep the desktop shell thin: it may call the Python CLI and loopback APIs, but catalog, import, and MCP logic stay in `screenatlas/`.
 - A schema change must increment `PRAGMA user_version`, add a migration and tests, and update [docs/data-format.md](docs/data-format.md) and the changelog. Never rewrite an existing catalog in place without an explicit, documented migration.

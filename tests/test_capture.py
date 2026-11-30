@@ -488,6 +488,53 @@ class CaptureTests(unittest.TestCase):
         self.assertIn("version 2", json.loads(data)["detail"])
         self.assertEqual(list(old.iterdir()), [old / "catalog.sqlite3"])
 
+    def test_binary_png_capture_and_check_urls_preflight(self):
+        meta = {
+            "url": "https://example.test/pricing",
+            "title": "Pricing — Studio",
+            "full_page": False,
+            "tags": ["pricing"],
+            "notes": "Binary upload",
+            "metadata": {"site_name": "Studio", "generator": "Next.js 15"},
+        }
+        ascii_meta = json.dumps(meta, ensure_ascii=True)
+        response, data = self.request(
+            "POST",
+            "/capture",
+            body=PNG_BYTES,
+            headers={
+                "Content-Type": "image/png",
+                "X-ScreenAtlas-Token": self.token,
+                "X-ScreenAtlas-Meta": ascii_meta,
+            },
+        )
+        self.assertEqual(response.status, 200, data)
+        imported = json.loads(data)
+        self.assertEqual(imported["status"], "imported")
+        self.assertEqual(imported["title"], "Pricing — Studio")
+
+        response, data = self.request(
+            "POST",
+            "/capture/check-urls",
+            body=json.dumps({"urls": [
+                "https://example.test/pricing",
+                "https://example.test/new-page",
+            ]}),
+            headers={"Content-Type": "application/json", "X-ScreenAtlas-Token": self.token},
+        )
+        self.assertEqual(response.status, 200, data)
+        checked = json.loads(data)
+        self.assertEqual(checked["existing"], {"https://example.test/pricing": imported["id"]})
+        self.assertEqual(checked["missing"], ["https://example.test/new-page"])
+
+        bad_resp, _ = self.request(
+            "POST",
+            "/capture",
+            body=PNG_BYTES,
+            headers={"Content-Type": "image/png", "X-ScreenAtlas-Token": self.token},
+        )
+        self.assertEqual(bad_resp.status, 400)
+
     def test_extension_manifest_requests_only_capture_permissions(self):
         extension = REPO_ROOT / "browser-extension"
         manifest = json.loads((extension / "manifest.json").read_text(encoding="utf-8"))
@@ -496,14 +543,20 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(manifest["host_permissions"], ["http://127.0.0.1/*"])
         self.assertNotIn("content_scripts", manifest)
         self.assertEqual(manifest["action"]["default_popup"], "popup.html")
+        self.assertEqual(manifest["background"]["service_worker"], "background.js")
         self.assertTrue((extension / "popup.html").is_file())
-        script = (extension / "popup.js").read_text(encoding="utf-8")
+        self.assertTrue((extension / "background.js").is_file())
+        script = (
+            (extension / "popup.js").read_text(encoding="utf-8")
+            + "\n"
+            + (extension / "background.js").read_text(encoding="utf-8")
+        )
         for forbidden in ("chrome.cookies", "chrome.history", "chrome.storage",
                           "chrome.scripting", "localStorage", "document.cookie"):
             self.assertNotIn(forbidden, script)
-        for required in ("/capture/pair", "captureVisibleTab", "Page.captureScreenshot",
-                         "X-ScreenAtlas-Token", "Page.navigate", "Runtime.evaluate",
-                         "chrome.tabs.create", "CHUNK_SIZE"):
+        for required in ("/capture/pair", "/capture/check-urls", "captureVisibleTab",
+                         "Page.captureScreenshot", "X-ScreenAtlas-Token", "X-ScreenAtlas-Meta",
+                         "Page.navigate", "Runtime.evaluate", "chrome.tabs.create", "CHUNK_SIZE"):
             self.assertIn(required, script)
         self.assertIn("http:", script)
         self.assertIn("https:", script)
@@ -511,7 +564,7 @@ class CaptureTests(unittest.TestCase):
         page = (extension / "popup.html").read_text(encoding="utf-8")
         self.assertNotIn("MAX_COLLECTION_URLS", script)
         for required in ("Collect from URLs", 'id="urls"', 'id="mode"', 'id="collect"',
-                         'id="stop"', 'id="progress"', 'id="bar"'):
+                         'id="stop"', 'id="progress"', 'id="bar"', 'id="skip-existing"'):
             self.assertIn(required, page)
 
     def test_desktop_capture_posts_the_bridge_image_field(self):

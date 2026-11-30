@@ -2,13 +2,36 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{Manager, State, WebviewUrl, WebviewWindowBuilder};
+
+#[derive(Clone, Serialize, Default)]
+struct CollectItemResult {
+    url: String,
+    status: String,
+    id: Option<u64>,
+    error: Option<String>,
+}
+
+#[derive(Clone, Serialize, Default)]
+struct CollectProgress {
+    running: bool,
+    total: usize,
+    processed: usize,
+    saved: usize,
+    skipped_existing: usize,
+    duplicates: usize,
+    failed: usize,
+    stopped: bool,
+    last_url: Option<String>,
+    error: Option<String>,
+    items: Vec<CollectItemResult>,
+}
 
 struct InnerState {
     library_root: Option<String>,
@@ -16,28 +39,68 @@ struct InnerState {
     gallery_child: Option<Child>,
     capture_port: u16,
     capture_child: Option<Child>,
+    collect_child: Option<Child>,
+    collect_progress: Arc<Mutex<CollectProgress>>,
     repo_root: PathBuf,
+}
+
+fn terminate_child(child: &mut Child, process_group: bool) {
+    #[cfg(unix)]
+    {
+        let target = if process_group {
+            format!("-{}", child.id())
+        } else {
+            child.id().to_string()
+        };
+        let _ = Command::new("kill")
+            .args(["-TERM", &target])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let deadline = Instant::now() + Duration::from_millis(1800);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = Command::new("kill")
+            .args(["-KILL", &target])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 impl InnerState {
     fn stop_gallery(&mut self) {
         if let Some(mut child) = self.gallery_child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child(&mut child, false);
         }
         self.gallery_port = None;
     }
 
     fn stop_capture(&mut self) {
         if let Some(mut child) = self.capture_child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child(&mut child, false);
+        }
+    }
+
+    fn stop_collect(&mut self) {
+        if let Some(mut child) = self.collect_child.take() {
+            terminate_child(&mut child, true);
+        }
+        if let Ok(mut prog) = self.collect_progress.lock() {
+            prog.running = false;
         }
     }
 }
 
 impl Drop for InnerState {
     fn drop(&mut self) {
+        self.stop_collect();
         self.stop_capture();
         self.stop_gallery();
     }
@@ -598,6 +661,7 @@ fn open_library(
         return Err(format!("Could not select library: {}", err.trim()));
     }
 
+    inner.stop_collect();
     inner.stop_capture();
     inner.stop_gallery();
 
@@ -729,6 +793,205 @@ async fn get_screen_image(id: u64, state: State<'_, ManagedState>) -> Result<Str
     Ok(format!("data:image/png;base64,{encoded}"))
 }
 
+fn collect_child_running(inner: &mut InnerState) -> bool {
+    let exited = match inner.collect_child.as_mut() {
+        Some(child) => !matches!(child.try_wait(), Ok(None)),
+        None => false,
+    };
+    if exited {
+        inner.collect_child = None;
+    }
+    inner.collect_child.is_some()
+}
+
+#[tauri::command]
+fn start_headless_collect(
+    urls: Vec<String>,
+    full_page: bool,
+    tags: Vec<String>,
+    notes: Option<String>,
+    refresh: bool,
+    state: State<'_, ManagedState>,
+) -> Result<CollectProgress, String> {
+    let (repo_root, root, progress_arc) = {
+        let mut inner = state.0.lock().map_err(|e| e.to_string())?;
+        if collect_child_running(&mut inner) {
+            return Err("A headless batch collection is already running".to_string());
+        }
+        let root = inner
+            .library_root
+            .clone()
+            .ok_or_else(|| "Open a library before collecting URLs".to_string())?;
+        (inner.repo_root.clone(), root, Arc::clone(&inner.collect_progress))
+    };
+
+    let parent_pid_str = std::process::id().to_string();
+    let mut cmd = Command::new(python_bin());
+    cmd.current_dir(&repo_root)
+        .env("PYTHONPATH", &repo_root)
+        .args([
+            "-B",
+            "-m",
+            "screenatlas",
+            "collect",
+            "--root",
+            &root,
+            "--json",
+            "--stdin-json",
+            "--parent-pid",
+            &parent_pid_str,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start headless collector: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let cfg = serde_json::json!({
+            "urls": urls,
+            "full_page": full_page,
+            "tags": tags,
+            "notes": notes,
+            "refresh": refresh,
+        });
+        stdin
+            .write_all(cfg.to_string().as_bytes())
+            .map_err(|e| format!("Failed to send batch config: {e}"))?;
+    }
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to attach collector output".to_string())?;
+    let stderr = child.stderr.take();
+
+    let initial = CollectProgress {
+        running: true,
+        total: urls.len(),
+        ..Default::default()
+    };
+    {
+        let mut prog = progress_arc.lock().map_err(|e| e.to_string())?;
+        *prog = initial.clone();
+    }
+    {
+        let mut inner = state.0.lock().map_err(|e| e.to_string())?;
+        inner.collect_child = Some(child);
+    }
+
+    let progress_for_err = Arc::clone(&progress_arc);
+    let err_handle = std::thread::spawn(move || -> String {
+        let mut buf = String::new();
+        if let Some(mut err_pipe) = stderr {
+            let _ = err_pipe.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                if let Ok(mut prog) = progress_for_err.lock() {
+                    if let Some(n) = val.get("total").and_then(|v| v.as_u64()) {
+                        prog.total = n as usize;
+                    }
+                    if let Some(n) = val.get("processed").and_then(|v| v.as_u64()) {
+                        prog.processed = n as usize;
+                    }
+                    if let Some(n) = val.get("saved").and_then(|v| v.as_u64()) {
+                        prog.saved = n as usize;
+                    }
+                    if let Some(n) = val.get("skipped_existing").and_then(|v| v.as_u64()) {
+                        prog.skipped_existing = n as usize;
+                    }
+                    if let Some(n) = val.get("duplicates").and_then(|v| v.as_u64()) {
+                        prog.duplicates = n as usize;
+                    }
+                    if let Some(n) = val.get("failed").and_then(|v| v.as_u64()) {
+                        prog.failed = n as usize;
+                    }
+                    let event_type = val.get("type").and_then(|v| v.as_str());
+                    if let Some(item_obj) = val.get("item") {
+                        if let Some(url) = item_obj.get("url").and_then(|u| u.as_str()) {
+                            prog.last_url = Some(url.to_string());
+                            if event_type == Some("item") {
+                                let status = item_obj
+                                    .get("status")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let id = item_obj.get("id").and_then(|i| i.as_u64());
+                                let error = item_obj
+                                    .get("error")
+                                    .and_then(|e| e.as_str())
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty());
+                                prog.items.push(CollectItemResult {
+                                    url: url.to_string(),
+                                    status,
+                                    id,
+                                    error,
+                                });
+                            }
+                        }
+                    }
+                    if event_type == Some("done") {
+                        prog.running = false;
+                        prog.stopped = val.get("stopped").and_then(|v| v.as_bool()).unwrap_or(false);
+                    }
+                }
+            }
+        }
+        let err_text = err_handle.join().unwrap_or_default();
+        if let Ok(mut prog) = progress_for_err.lock() {
+            prog.running = false;
+            let trimmed = err_text.trim();
+            if !trimmed.is_empty() && prog.processed == 0 {
+                prog.error = Some(trimmed.to_string());
+            }
+        }
+    });
+
+    Ok(initial)
+}
+
+#[tauri::command]
+fn headless_collect_status(state: State<'_, ManagedState>) -> Result<CollectProgress, String> {
+    let mut inner = state.0.lock().map_err(|e| e.to_string())?;
+    let still_running = collect_child_running(&mut inner);
+    let mut prog = inner
+        .collect_progress
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone();
+    if !still_running {
+        prog.running = false;
+    }
+    Ok(prog)
+}
+
+#[tauri::command]
+fn stop_headless_collect(state: State<'_, ManagedState>) -> Result<CollectProgress, String> {
+    let mut inner = state.0.lock().map_err(|e| e.to_string())?;
+    inner.stop_collect();
+    let mut prog = inner.collect_progress.lock().map_err(|e| e.to_string())?;
+    prog.running = false;
+    prog.stopped = true;
+    Ok(prog.clone())
+}
+
 #[tauri::command]
 fn toggle_capture(enable: bool, state: State<'_, ManagedState>) -> Result<AppStateDto, String> {
     let mut inner = state.0.lock().map_err(|e| e.to_string())?;
@@ -760,6 +1023,8 @@ pub fn run() {
             gallery_child: None,
             capture_port: 8766,
             capture_child: None,
+            collect_child: None,
+            collect_progress: Arc::new(Mutex::new(CollectProgress::default())),
             repo_root,
         })))
         .invoke_handler(tauri::generate_handler![
@@ -774,10 +1039,23 @@ pub fn run() {
             capture_webview,
             capture_bridge_status,
             queue_capture_urls,
+            start_headless_collect,
+            headless_collect_status,
+            stop_headless_collect,
             delete_screen,
             find_duplicates,
             remove_duplicates
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running ScreenAtlas desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building ScreenAtlas desktop")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let state = app_handle.state::<ManagedState>();
+                if let Ok(mut inner) = state.0.lock() {
+                    inner.stop_collect();
+                    inner.stop_capture();
+                    inner.stop_gallery();
+                };
+            }
+        });
 }

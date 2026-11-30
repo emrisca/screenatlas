@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { AppState, BridgeStatus } from "../types";
+import type { AppState, BridgeStatus, CollectProgress } from "../types";
 
 interface CaptureDrawerProps {
   appState: AppState;
@@ -11,6 +11,8 @@ interface CaptureDrawerProps {
   batchFull: boolean;
   batchTags: string;
   batchNotes: string;
+  batchRefresh: boolean;
+  collectProgress: CollectProgress | null;
   onCaptureUrlChange: (val: string) => void;
   onOpenCaptureUrl: (e: React.FormEvent) => void;
   onCaptureWebview: (fullPage: boolean) => void;
@@ -18,6 +20,9 @@ interface CaptureDrawerProps {
   onBatchFullChange: (full: boolean) => void;
   onBatchTagsChange: (val: string) => void;
   onBatchNotesChange: (val: string) => void;
+  onBatchRefreshChange: (refresh: boolean) => void;
+  onCollectHeadless: () => void;
+  onStopHeadless: () => void;
   onSendBatch: (e: React.FormEvent) => void;
   onToggleBridge: () => void;
   onClose: () => void;
@@ -33,6 +38,8 @@ export function CaptureDrawer({
   batchFull,
   batchTags,
   batchNotes,
+  batchRefresh,
+  collectProgress,
   onCaptureUrlChange,
   onOpenCaptureUrl,
   onCaptureWebview,
@@ -40,12 +47,29 @@ export function CaptureDrawer({
   onBatchFullChange,
   onBatchTagsChange,
   onBatchNotesChange,
+  onBatchRefreshChange,
+  onCollectHeadless,
+  onStopHeadless,
   onSendBatch,
   onToggleBridge,
   onClose,
 }: CaptureDrawerProps) {
   const [tab, setTab] = useState<"window" | "batch">("window");
   const [showHelp, setShowHelp] = useState(false);
+  const [showDetails, setShowDetails] = useState(false);
+
+  const collectingHeadless = Boolean(collectProgress?.running);
+  const progressPct =
+    collectProgress && collectProgress.total > 0
+      ? Math.round((collectProgress.processed / collectProgress.total) * 100)
+      : 0;
+  const items = collectProgress?.items ?? [];
+  const failedItems = items.filter((item) => item.status === "failed");
+  const skippedItems = items.filter(
+    (item) => item.status === "skipped_existing" || item.status === "duplicate"
+  );
+  const hasDetails = failedItems.length > 0 || skippedItems.length > 0;
+  const detailsExpanded = showDetails || (!collectingHeadless && failedItems.length > 0);
 
   return (
     <section className="capture-drawer" aria-label="Capture tools">
@@ -68,7 +92,7 @@ export function CaptureDrawer({
               className={`capture-tab ${tab === "batch" ? "active" : ""}`}
               onClick={() => setTab("batch")}
             >
-              Extension Batch Queue
+              Batch URLs
             </button>
           </div>
           <span className={`bridge-pill mono ${bridge.running ? "on" : ""}`}>
@@ -147,7 +171,7 @@ export function CaptureDrawer({
                 value={batchFull ? "full" : "viewport"}
                 onChange={(e) => onBatchFullChange(e.target.value === "full")}
               >
-                <option value="viewport">Viewport</option>
+                <option value="viewport">Viewport (2x)</option>
                 <option value="full">Full page</option>
               </select>
               <input
@@ -162,27 +186,120 @@ export function CaptureDrawer({
                 onChange={(e) => onBatchNotesChange(e.target.value)}
               />
               <div className="batch-submit-row">
-                <span className="subtle" style={{ fontSize: "11.5px" }}>
-                  {bridge.running
-                    ? "Ready to queue URLs for the browser extension."
-                    : "Turn on the bridge to send URLs."}
-                </span>
-                <button
-                  type="submit"
-                  className="primary"
-                  disabled={busy || !bridge.running}
-                >
-                  Send to extension
-                </button>
+                <label className="batch-check">
+                  <input
+                    type="checkbox"
+                    checked={batchRefresh}
+                    onChange={(e) => onBatchRefreshChange(e.target.checked)}
+                    disabled={collectingHeadless}
+                  />
+                  Re-capture existing
+                </label>
+                <div className="batch-actions">
+                  {collectingHeadless ? (
+                    <button type="button" className="danger sm" onClick={onStopHeadless}>
+                      Stop headless
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="primary"
+                      onClick={onCollectHeadless}
+                      disabled={busy || !appState.library_root}
+                    >
+                      Collect headless
+                    </button>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={busy || collectingHeadless || !bridge.running}
+                    title={
+                      bridge.running
+                        ? "Queue for the Chrome extension (for logged-in pages)"
+                        : "Turn on the bridge to queue for the Chrome extension"
+                    }
+                  >
+                    Send to extension
+                  </button>
+                </div>
               </div>
             </div>
           </form>
+          {collectProgress && collectProgress.total > 0 && (
+            <div className="batch-progress" role="status">
+              <div className="batch-progress-head mono">
+                <span>
+                  {collectProgress.running ? "Collecting headlessly" : collectProgress.stopped ? "Stopped" : "Headless batch done"}
+                  {" · "}
+                  {collectProgress.processed}/{collectProgress.total}
+                </span>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                  <span>
+                    {collectProgress.saved} saved · {collectProgress.skipped_existing} skipped
+                    {collectProgress.duplicates ? ` · ${collectProgress.duplicates} dup` : ""}
+                    {collectProgress.failed ? ` · ${collectProgress.failed} failed` : ""}
+                  </span>
+                  {hasDetails && (
+                    <button
+                      type="button"
+                      className="ghost sm"
+                      onClick={() => setShowDetails((prev) => !prev)}
+                    >
+                      {detailsExpanded ? "Hide log" : "Log"}
+                    </button>
+                  )}
+                  {!collectingHeadless && failedItems.length > 0 && (
+                    <button
+                      type="button"
+                      className="ghost sm"
+                      onClick={() => onBatchUrlsChange(failedItems.map((item) => item.url).join("\n"))}
+                      title="Load failed URLs back into the box (e.g. to Send to extension)"
+                    >
+                      Load failed
+                    </button>
+                  )}
+                </span>
+              </div>
+              <div className="batch-progress-track">
+                <div className="batch-progress-bar" style={{ width: `${progressPct}%` }} />
+              </div>
+              {collectProgress.running && collectProgress.last_url && (
+                <div className="batch-progress-current mono" title={collectProgress.last_url}>
+                  {collectProgress.last_url}
+                </div>
+              )}
+              {detailsExpanded && hasDetails && (
+                <ul className="batch-log mono">
+                  {failedItems.map((item) => (
+                    <li key={`fail-${item.url}`} className="batch-log-item failed">
+                      <span className="batch-log-badge">FAIL</span>
+                      <span className="batch-log-url" title={item.url}>{item.url}</span>
+                      <span className="batch-log-detail">{item.error || "Failed"}</span>
+                    </li>
+                  ))}
+                  {skippedItems.map((item) => (
+                    <li key={`skip-${item.status}-${item.url}`} className="batch-log-item skipped">
+                      <span className="batch-log-badge">
+                        {item.status === "duplicate" ? "DUP" : "SKIP"}
+                      </span>
+                      <span className="batch-log-url" title={item.url}>{item.url}</span>
+                      <span className="batch-log-detail">
+                        {item.status === "duplicate"
+                          ? `Identical image (#${item.id ?? "?"})`
+                          : `Already in library (#${item.id ?? "?"})`}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
           {showHelp && (
             <p className="capture-help">
-              Open the ScreenAtlas extension popup and click <strong>Capture queue</strong> to
-              capture these URLs (3 tabs at a time, resumes if closed). If the bridge port above is
-              not 8766, enter that port in the popup&apos;s Bridge field. Page metadata fills blank
-              app, screen, platform, notes, and tag fields.
+              <strong>Collect headless</strong> captures public URLs concurrently in a background
+              Chromium worker without touching your browser or starting the bridge, skipping URLs
+              already in the library unless <em>Re-capture existing</em> is checked. Use{" "}
+              <strong>Send to extension</strong> when pages require your logged-in browser session.
             </p>
           )}
         </>

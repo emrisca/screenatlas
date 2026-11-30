@@ -13,6 +13,7 @@ import {
 import type {
   AppState,
   BridgeStatus,
+  CollectProgress,
   DuplicateReport,
   EditFormState,
   Facets,
@@ -90,6 +91,8 @@ export default function App() {
   const [batchFull, setBatchFull] = useState(false);
   const [batchTags, setBatchTags] = useState("");
   const [batchNotes, setBatchNotes] = useState("");
+  const [batchRefresh, setBatchRefresh] = useState(false);
+  const [collectProgress, setCollectProgress] = useState<CollectProgress | null>(null);
   const [bridge, setBridge] = useState<BridgeStatus>(IDLE_BRIDGE);
 
   useEffect(() => {
@@ -186,6 +189,40 @@ export default function App() {
     }, 2500);
     return () => window.clearInterval(timer);
   }, [appState?.gallery_port, appState?.capture_running, refreshScreens, refreshBridge]);
+
+  useEffect(() => {
+    if (!collectProgress?.running) return;
+    let active = true;
+    const timer = window.setInterval(async () => {
+      try {
+        const next = await invoke<CollectProgress>("headless_collect_status");
+        if (!active) return;
+        setCollectProgress(next);
+        if (next.saved > 0) {
+          refreshScreens();
+        }
+        if (!next.running) {
+          if (next.error) {
+            setErrorMsg(next.error);
+          } else {
+            setStatusMsg(
+              `${next.stopped ? "Stopped" : "Headless batch finished"}: ${next.saved} saved, ${next.skipped_existing} skipped` +
+                (next.duplicates ? `, ${next.duplicates} duplicate` : "") +
+                (next.failed ? `, ${next.failed} failed` : "") +
+                "."
+            );
+          }
+          refreshScreens();
+        }
+      } catch (err) {
+        if (active) setErrorMsg(String(err));
+      }
+    }, 900);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [collectProgress?.running, refreshScreens]);
 
   const selectedScreen = useMemo(
     () => screens.find((s) => s.id === selectedId) ?? null,
@@ -360,8 +397,7 @@ export default function App() {
     }
   }
 
-  async function handleSendBatch(e: React.FormEvent) {
-    e.preventDefault();
+  function parseBatchInputs(): { urls: string[]; tags: string[]; notes: string | null } | null {
     const lines = batchUrls
       .split(/\r?\n/)
       .map((line) => line.trim())
@@ -371,26 +407,67 @@ export default function App() {
       const normalized = normalizeUrl(line);
       if (!normalized) {
         setErrorMsg(`Not an http:// or https:// URL: ${line}`);
-        return;
+        return null;
       }
       if (!urls.includes(normalized)) urls.push(normalized);
     }
     if (urls.length === 0) {
-      setErrorMsg("Enter at least one URL to send to the extension.");
-      return;
+      setErrorMsg("Enter at least one URL.");
+      return null;
     }
+    const tags = batchTags
+      .split(",")
+      .map((tag) => tag.trim())
+      .filter(Boolean);
+    return { urls, tags, notes: batchNotes.trim() || null };
+  }
+
+  async function handleCollectHeadless() {
+    const parsed = parseBatchInputs();
+    if (!parsed) return;
+    setBusy(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const progress = await invoke<CollectProgress>("start_headless_collect", {
+        urls: parsed.urls,
+        fullPage: batchFull,
+        tags: parsed.tags,
+        notes: parsed.notes,
+        refresh: batchRefresh,
+      });
+      setCollectProgress(progress);
+      setStatusMsg(`Collecting ${parsed.urls.length} URL(s) headlessly...`);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleStopHeadless() {
+    try {
+      const progress = await invoke<CollectProgress>("stop_headless_collect");
+      setCollectProgress(progress);
+      setStatusMsg("Stopped headless batch collection.");
+      await refreshScreens();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  }
+
+  async function handleSendBatch(e: React.FormEvent) {
+    e.preventDefault();
+    const parsed = parseBatchInputs();
+    if (!parsed) return;
     setBusy(true);
     setErrorMsg(null);
     try {
-      const tags = batchTags
-        .split(",")
-        .map((tag) => tag.trim())
-        .filter(Boolean);
       const res = await invoke<{ queued: number }>("queue_capture_urls", {
-        urls,
+        urls: parsed.urls,
         fullPage: batchFull,
-        tags,
-        notes: batchNotes.trim() || null,
+        tags: parsed.tags,
+        notes: parsed.notes,
       });
       setStatusMsg(
         `Sent ${res.queued} URL(s). Open the ScreenAtlas extension popup and click Capture queue.`
@@ -802,6 +879,8 @@ export default function App() {
                 batchFull={batchFull}
                 batchTags={batchTags}
                 batchNotes={batchNotes}
+                batchRefresh={batchRefresh}
+                collectProgress={collectProgress}
                 onCaptureUrlChange={setCaptureUrl}
                 onOpenCaptureUrl={handleOpenCaptureUrl}
                 onCaptureWebview={handleCaptureWebview}
@@ -809,6 +888,9 @@ export default function App() {
                 onBatchFullChange={setBatchFull}
                 onBatchTagsChange={setBatchTags}
                 onBatchNotesChange={setBatchNotes}
+                onBatchRefreshChange={setBatchRefresh}
+                onCollectHeadless={handleCollectHeadless}
+                onStopHeadless={handleStopHeadless}
                 onSendBatch={handleSendBatch}
                 onToggleBridge={handleToggleCapture}
                 onClose={() => setCaptureOpen(false)}

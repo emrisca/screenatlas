@@ -2,8 +2,12 @@ import argparse
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
+import sys
+import threading
 
+from .collect import CollectError, CollectOptions, collect_urls
 from .importer import import_png, import_png_folder
 from .library import init_catalog, migrate_catalog
 from .metadata import edit_metadata, remove_duplicates, remove_screenshot
@@ -75,12 +79,19 @@ def exit_when_parent_gone(server, parent_pid):
     thread, so a probe that cannot run leaves the bridge serving instead of
     looking healthy while its owner is gone.
     """
-    if not parent_is_alive(parent_pid):
+    def _shutdown_now():
+        try:
+            server.server_close()
+        except Exception:
+            pass
         os._exit(0)
+
+    if not parent_is_alive(parent_pid):
+        _shutdown_now()
 
     def check():
         if not parent_is_alive(parent_pid):
-            os._exit(0)
+            _shutdown_now()
 
     server.service_actions = check
 
@@ -156,6 +167,23 @@ def main():
     capture.add_argument("--port", type=port_number, default=8766, help="loopback port, 0 for any free port (default 8766)")
     capture.add_argument("--parent-pid", type=positive_integer,
                          help="exit when this process is gone (used by the desktop app)")
+    collect = commands.add_parser("collect", help="capture URLs headlessly with an installed Chromium browser")
+    collect.add_argument("urls", nargs="*", help="http:// or https:// URLs to capture")
+    collect.add_argument("--root", type=Path, help="library folder (defaults to the saved selection)")
+    collect.add_argument("--file", type=Path, help="read URLs from a text file (one per line, - for stdin)")
+    collect.add_argument("--stdin-json", action="store_true", help="read batch config JSON from stdin")
+    collect.add_argument("--full-page", action="store_true", help="capture the full scrollable page height")
+    collect.add_argument("--tag", dest="tags", action="append", help="apply this tag to every capture")
+    collect.add_argument("--notes", help="notes applied to every capture")
+    collect.add_argument("--concurrency", type=positive_integer, default=4, help="parallel browser tabs (default 4)")
+    collect.add_argument("--width", type=positive_integer, default=1440, help="viewport width (default 1440)")
+    collect.add_argument("--height", type=positive_integer, default=900, help="viewport height (default 900)")
+    collect.add_argument("--scale", type=positive_integer, default=2, help="device scale factor 1-3 (default 2)")
+    collect.add_argument("--refresh", action="store_true", help="re-capture URLs already present in the library")
+    collect.add_argument("--browser", help="explicit Chrome/Chromium/Brave/Edge executable path")
+    collect.add_argument("--json", action="store_true", dest="json_output", help="stream NDJSON progress and summary")
+    collect.add_argument("--parent-pid", type=positive_integer,
+                         help="exit and clean up when this parent process ID stops running")
     backup = commands.add_parser("backup", help="copy a library to a new folder and verify it")
     backup.add_argument("root", type=Path, help="existing library directory")
     backup.add_argument("destination", type=Path, help="new or empty backup directory")
@@ -230,6 +258,86 @@ def main():
                 print("\nStopped.")
             finally:
                 server.server_close()
+        elif args.command == "collect":
+            root = args.root if args.root is not None else selected_library()
+            if args.stdin_json:
+                cfg = json.loads(sys.stdin.read() or "{}")
+                if not isinstance(cfg, dict):
+                    raise CollectError("stdin JSON must be an object")
+                urls = list(cfg.get("urls") or [])
+                opts = CollectOptions(
+                    full_page=bool(cfg.get("full_page", args.full_page)),
+                    tags=cfg.get("tags") if cfg.get("tags") is not None else args.tags,
+                    notes=cfg.get("notes") if cfg.get("notes") is not None else args.notes,
+                    concurrency=int(cfg.get("concurrency") or args.concurrency),
+                    width=int(cfg.get("width") or args.width),
+                    height=int(cfg.get("height") or args.height),
+                    scale=int(cfg.get("scale") or args.scale),
+                    refresh=bool(cfg.get("refresh", args.refresh)),
+                    browser=cfg.get("browser") or args.browser,
+                    parent_pid=cfg.get("parent_pid") if cfg.get("parent_pid") is not None else args.parent_pid,
+                )
+            else:
+                urls = list(args.urls)
+                if args.file is not None:
+                    raw = sys.stdin.read() if str(args.file) == "-" else args.file.read_text(encoding="utf-8")
+                    for line in raw.splitlines():
+                        item = line.strip()
+                        if item and not item.startswith("#"):
+                            urls.append(item)
+                if not urls:
+                    collect.error("provide URLs, --file, or --stdin-json")
+                opts = CollectOptions(
+                    full_page=args.full_page,
+                    tags=args.tags,
+                    notes=args.notes,
+                    concurrency=args.concurrency,
+                    width=args.width,
+                    height=args.height,
+                    scale=args.scale,
+                    refresh=args.refresh,
+                    browser=args.browser,
+                    parent_pid=args.parent_pid,
+                )
+
+            def _emit(event):
+                if args.json_output:
+                    print(json.dumps(event, ensure_ascii=True), flush=True)
+                else:
+                    item = event["item"]
+                    status = item["status"]
+                    if event.get("type") == "status":
+                        reason = f" ({item['error']})" if item.get("error") else ""
+                        print(f"[retry] {item['url']}{reason}", flush=True)
+                    else:
+                        detail = f" (#{item['id']})" if "id" in item else f" - {item.get('error', '')}"
+                        print(f"[{event['processed']}/{event['total']}] {status}: {item['url']}{detail}", flush=True)
+
+            stop_event = threading.Event()
+            prev_handlers = {}
+            for sig_name in ("SIGTERM", "SIGINT"):
+                sig = getattr(signal, sig_name, None)
+                if sig is not None:
+                    try:
+                        prev_handlers[sig] = signal.signal(sig, lambda _s, _f: stop_event.set())
+                    except ValueError:
+                        pass
+            try:
+                summary = collect_urls(root, urls, opts, on_progress=_emit, stop_event=stop_event)
+            finally:
+                for sig, prev in prev_handlers.items():
+                    try:
+                        signal.signal(sig, prev)
+                    except (ValueError, OSError):
+                        pass
+            if args.json_output:
+                print(json.dumps({"type": "done", **summary}, ensure_ascii=True), flush=True)
+            else:
+                print(
+                    f"Collected {summary['processed']} URL(s): "
+                    f"{summary['saved']} saved, {summary['skipped_existing']} skipped, "
+                    f"{summary['duplicates']} duplicate, {summary['failed']} failed."
+                )
         elif args.command == "capture":
             from .capture import capture_server
             root = args.root if args.root is not None else selected_library()
@@ -265,7 +373,7 @@ def main():
             print("Summary: " + ", ".join(f"{status}={count}" for status, count in counts.items()))
             if counts["failed"]:
                 parser.exit(1)
-    except (OSError, ValueError, sqlite3.Error) as exc:
+    except (CollectError, OSError, ValueError, sqlite3.Error) as exc:
         parser.exit(1, f"screenatlas: {exc}\n")
 
 

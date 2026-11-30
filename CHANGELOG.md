@@ -7,6 +7,19 @@ All notable changes to ScreenAtlas are recorded here. The format follows [Keep a
 ### Added
 
 - Opt-in MCP image delivery: starting the server with `--allow-images` registers `get_screen_image`, which returns one screenshot's PNG, JPEG, or WebP pixels as MCP image content. Paths stay confined to the bound library, bytes are checked against the catalog SHA-256, and files over 16 MiB are refused. The default server still returns metadata only.
+- Zero-dependency headless batch collector (`screenatlas collect` CLI and `Collect headless` in the desktop **Batch URLs** drawer): runs concurrent CDP captures in an isolated temporary Chromium/Chrome/Brave/Edge profile without touching the interactive browser or starting the capture bridge.
+- Pre-flight exact-URL dedupe endpoint (`POST /capture/check-urls`) and matching toggles in the extension (`Skip URLs already in library`) and desktop drawer (`Re-capture existing`).
+- Binary `image/png` upload support on `POST /capture` (`X-ScreenAtlas-Meta` header), avoiding base64 JSON inflation during browser captures.
+- Expandable per-URL batch log (`FAIL`, `SKIP`, `DUP` with IDs and reasons) plus a **Load failed** button in the desktop capture drawer so failed or challenge-blocked URLs can be handed straight to **Send to extension**.
+
+### Changed
+
+- Extension batch collection (`browser-extension/` v0.2.0) now runs in an MV3 `background.js` service worker (`3` concurrent workers, `25s` load timeout) so closing the popup does not stop a running batch, and uploads PNG bytes directly.
+- Headless batch collection falls back after `DOMContentLoaded` (`8s` grace) when `Page.loadEventFired` stalls, retries timed-out URLs once sequentially (`35s` timeout), and rejects Cloudflare/Vercel/DDoS-Guard challenge interstitials instead of saving them into the catalog.
+
+### Fixed
+
+- Headless batch runs now report `"Timed out"` instead of blank strings for empty `TimeoutError` exceptions, isolate the browser in its own process group with `--parent-pid` / `SIGTERM` / `atexit` cleanup, sweep abandoned `screenatlas-cdp-*` temp directories on startup, and tear down child servers cleanly when the desktop app exits.
 
 ## [0.1.0] - 2026-11-30
 

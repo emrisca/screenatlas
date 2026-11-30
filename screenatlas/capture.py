@@ -24,7 +24,7 @@ import threading
 from urllib.parse import urlsplit
 
 from .importer import PNG_SIGNATURE, _import_png_data, _open_writable_catalog, _read_png
-from .library import _validate_database, require_catalog
+from .library import _validate_database, require_catalog, require_catalog_with_identity
 from .loopback import LoopbackHTTPServer, host_allowed
 
 
@@ -206,14 +206,10 @@ def _automatic_metadata(metadata, url):
     }
 
 
-def _decode_image(payload):
-    image = payload.get("image")
-    if not isinstance(image, str) or not image:
-        raise CaptureError(400, "image must be a base64 PNG string")
-    try:
-        data = base64.b64decode(image, validate=True)
-    except (binascii.Error, ValueError) as exc:
-        raise CaptureError(400, "image must be valid base64") from exc
+def _validate_png_bytes(data):
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise CaptureError(400, "image must be PNG bytes")
+    data = bytes(data)
     if len(data) > MAX_IMAGE_BYTES:
         raise CaptureError(413, f"image must be at most {MAX_IMAGE_BYTES // (1024 * 1024)} MiB")
     if not data.startswith(PNG_SIGNATURE) or len(data) < 24:
@@ -228,17 +224,56 @@ def _decode_image(payload):
     return data, width, height
 
 
+def _decode_image(payload):
+    image = payload.get("image")
+    if not isinstance(image, str) or not image:
+        raise CaptureError(400, "image must be a base64 PNG string")
+    try:
+        data = base64.b64decode(image, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise CaptureError(400, "image must be valid base64") from exc
+    return _validate_png_bytes(data)
+
+
 def _provenance_note(title, width, height, full_page):
     kind = "full page" if full_page else "viewport"
     label = f'"{title}"' if title else "untitled page"
     return f"Browser capture of {label}: {width}x{height} px {kind}."
 
 
-def store_capture(root, payload):
-    """Validate one capture payload, import it, and return a JSON-ready result."""
+def check_existing_urls(root, urls):
+    """Return which supplied URLs already exist in catalog provenance."""
+    urls = _clean_urls(urls)
+    root = Path(os.path.abspath(root))
+    catalog, identity = require_catalog_with_identity(root)
+    uri = catalog.absolute().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        current = catalog.lstat()
+        if (current.st_dev, current.st_ino) != identity:
+            raise CaptureError(500, f"catalog changed before reading: {catalog}")
+        version = _validate_database(db, catalog)
+        if version != 2:
+            return {"existing": {}, "missing": list(urls)}
+        existing = {}
+        for index in range(0, len(urls), 200):
+            chunk = urls[index:index + 200]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = db.execute(
+                f"SELECT source_url, MIN(screenshot_id) FROM provenance "
+                f"WHERE source_url IN ({placeholders}) GROUP BY source_url",
+                chunk,
+            ).fetchall()
+            for source_url, screenshot_id in rows:
+                existing[source_url] = screenshot_id
+        missing = [url for url in urls if url not in existing]
+        return {"existing": existing, "missing": missing}
+
+
+def store_capture_bytes(root, data, payload):
+    """Validate PNG bytes and capture metadata, import them, and return a JSON-ready result."""
     if not isinstance(payload, dict):
-        raise CaptureError(400, "capture body must be a JSON object")
-    data, width, height = _decode_image(payload)
+        raise CaptureError(400, "capture metadata must be a JSON object")
+    data, width, height = _validate_png_bytes(data)
     url = _clean_text(payload.get("url"), "url", MAX_URL_LENGTH, required=True)
     try:
         scheme = urlsplit(url).scheme.lower()
@@ -264,57 +299,64 @@ def store_capture(root, payload):
 
     root = Path(os.path.abspath(root))
     catalog = root / "catalog.sqlite3"
-    # Refuse v1 before importing, so a rejected capture cannot add a raw row.
+    digest = hashlib.sha256(data).hexdigest()
+    captured_at = _timestamp()
     with closing(_open_writable_catalog(root)) as db:
+        # Refuse v1 before importing, so a rejected capture cannot add a raw row.
         if _validate_database(db, catalog) != 2:
             raise CaptureError(409, "browser capture requires a version 2 catalog; "
                                     "run `python -m screenatlas migrate` first")
-
-    digest = hashlib.sha256(data).hexdigest()
-    imported = _import_png_data(root, data)
-    captured_at = _timestamp()
-    with closing(_open_writable_catalog(root)) as db, db:
-        db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT id FROM screenshots WHERE sha256 = ?", (digest,)).fetchone()
-        if row is None:
-            raise CaptureError(500, "the captured image was not cataloged")
-        screenshot_id = row[0]
-        if not imported:
-            return {"status": "duplicate", "id": screenshot_id, "sha256": digest}
-        summary = _provenance_note(title, width, height, full_page)
-        db.execute("INSERT INTO provenance (screenshot_id, source_url, captured_at, notes) "
-                   "VALUES (?, ?, ?, ?)", (screenshot_id, url, captured_at, summary))
-        auto = _automatic_metadata(metadata, url)
-        effective_notes = notes if notes is not None else (auto["notes"] if auto else None)
-        effective_tags = list(tags)
-        if auto:
-            for tag in auto["tags"]:
-                if tag.casefold() not in {existing.casefold() for existing in effective_tags}:
-                    effective_tags.append(tag)
-        effective_tags = effective_tags[:MAX_TAGS]
-        if effective_notes is not None or (auto and (auto["app"] or auto["screen"] or auto["platform"])):
-            db.execute("INSERT OR IGNORE INTO screenshot_metadata (screenshot_id) VALUES (?)",
-                       (screenshot_id,))
-            if auto and auto["app"]:
-                db.execute("INSERT OR IGNORE INTO apps (name) VALUES (?)", (auto["app"],))
-                app_id = db.execute("SELECT id FROM apps WHERE name = ?", (auto["app"],)).fetchone()[0]
-                db.execute("UPDATE screenshot_metadata SET app_id = ? WHERE screenshot_id = ?",
-                           (app_id, screenshot_id))
-            for field in ("platform", "screen"):
-                if auto and auto[field]:
-                    db.execute(f"UPDATE screenshot_metadata SET {field} = ? WHERE screenshot_id = ?",
-                               (auto[field], screenshot_id))
-            if effective_notes is not None:
-                db.execute("UPDATE screenshot_metadata SET notes = ? WHERE screenshot_id = ?",
-                           (effective_notes, screenshot_id))
-        for tag in effective_tags:
-            db.execute("INSERT OR IGNORE INTO tags (name) VALUES (?)", (tag,))
-            tag_id = db.execute("SELECT id FROM tags WHERE name = ?", (tag,)).fetchone()[0]
-            db.execute("INSERT INTO screenshot_tags (screenshot_id, tag_id) VALUES (?, ?)",
-                       (screenshot_id, tag_id))
+        imported = _import_png_data(root, data, db=db)
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT id FROM screenshots WHERE sha256 = ?", (digest,)).fetchone()
+            if row is None:
+                raise CaptureError(500, "the captured image was not cataloged")
+            screenshot_id = row[0]
+            if not imported:
+                return {"status": "duplicate", "id": screenshot_id, "sha256": digest}
+            summary = _provenance_note(title, width, height, full_page)
+            db.execute("INSERT INTO provenance (screenshot_id, source_url, captured_at, notes) "
+                       "VALUES (?, ?, ?, ?)", (screenshot_id, url, captured_at, summary))
+            auto = _automatic_metadata(metadata, url)
+            effective_notes = notes if notes is not None else (auto["notes"] if auto else None)
+            effective_tags = list(tags)
+            if auto:
+                for tag in auto["tags"]:
+                    if tag.casefold() not in {existing.casefold() for existing in effective_tags}:
+                        effective_tags.append(tag)
+            effective_tags = effective_tags[:MAX_TAGS]
+            if effective_notes is not None or (auto and (auto["app"] or auto["screen"] or auto["platform"])):
+                db.execute("INSERT OR IGNORE INTO screenshot_metadata (screenshot_id) VALUES (?)",
+                           (screenshot_id,))
+                if auto and auto["app"]:
+                    db.execute("INSERT OR IGNORE INTO apps (name) VALUES (?)", (auto["app"],))
+                    app_id = db.execute("SELECT id FROM apps WHERE name = ?", (auto["app"],)).fetchone()[0]
+                    db.execute("UPDATE screenshot_metadata SET app_id = ? WHERE screenshot_id = ?",
+                               (app_id, screenshot_id))
+                for field in ("platform", "screen"):
+                    if auto and auto[field]:
+                        db.execute(f"UPDATE screenshot_metadata SET {field} = ? WHERE screenshot_id = ?",
+                                   (auto[field], screenshot_id))
+                if effective_notes is not None:
+                    db.execute("UPDATE screenshot_metadata SET notes = ? WHERE screenshot_id = ?",
+                               (effective_notes, screenshot_id))
+            for tag in effective_tags:
+                db.execute("INSERT OR IGNORE INTO tags (name) VALUES (?)", (tag,))
+                tag_id = db.execute("SELECT id FROM tags WHERE name = ?", (tag,)).fetchone()[0]
+                db.execute("INSERT INTO screenshot_tags (screenshot_id, tag_id) VALUES (?, ?)",
+                           (screenshot_id, tag_id))
     return {"status": "imported", "id": screenshot_id, "sha256": digest,
             "width": width, "height": height, "url": url, "title": title,
             "captured_at": captured_at, "full_page": full_page}
+
+
+def store_capture(root, payload):
+    """Validate one JSON capture payload, import it, and return a JSON-ready result."""
+    if not isinstance(payload, dict):
+        raise CaptureError(400, "capture body must be a JSON object")
+    data, _width, _height = _decode_image(payload)
+    return store_capture_bytes(root, data, payload)
 
 
 class CaptureHandler(BaseHTTPRequestHandler):
@@ -357,7 +399,7 @@ class CaptureHandler(BaseHTTPRequestHandler):
         if origin:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-ScreenAtlas-Token")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-ScreenAtlas-Token, X-ScreenAtlas-Meta")
             self.send_header("Access-Control-Max-Age", "600")
             if self.headers.get("Access-Control-Request-Private-Network", "").lower() == "true":
                 self.send_header("Access-Control-Allow-Private-Network", "true")
@@ -367,7 +409,7 @@ class CaptureHandler(BaseHTTPRequestHandler):
         if not self._host_allowed():
             return self._error(403, "the Host header is not loopback")
         path = urlsplit(self.path).path
-        if path not in ("/capture", "/capture/queue", "/capture/queue/ack"):
+        if path not in ("/capture", "/capture/queue", "/capture/queue/ack", "/capture/check-urls"):
             return self._error(404, "not found")
         if not self._authorized():
             return self._error(401, "capture token missing or invalid; start the bridge again "
@@ -399,9 +441,23 @@ class CaptureHandler(BaseHTTPRequestHandler):
                 completed = len(done)
             return self._json(200, {"queued": remaining, "completed": completed,
                                     "queue": batch})
+        if path == "/capture/check-urls":
+            try:
+                body = self._read_json()
+                result = check_existing_urls(self.server.root, body.get("urls"))
+            except CaptureError as exc:
+                return self._error(exc.status, str(exc))
+            except (OSError, sqlite3.Error) as exc:
+                return self._error(500, f"the local library could not be read: {exc}")
+            return self._json(200, result)
         try:
-            payload = self._read_json()
-            result = store_capture(self.server.root, payload)
+            content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            if content_type in ("image/png", "application/octet-stream"):
+                raw_png, payload = self._read_binary_capture()
+                result = store_capture_bytes(self.server.root, raw_png, payload)
+            else:
+                payload = self._read_json()
+                result = store_capture(self.server.root, payload)
         except CaptureError as exc:
             return self._error(exc.status, str(exc))
         except (OSError, sqlite3.Error) as exc:
@@ -467,6 +523,39 @@ class CaptureHandler(BaseHTTPRequestHandler):
         if not isinstance(payload, dict):
             raise CaptureError(400, "capture body must be a JSON object")
         return payload
+
+    def _read_binary_capture(self):
+        raw_meta = self.headers.get("X-ScreenAtlas-Meta")
+        if raw_meta is None or not raw_meta.strip():
+            raise CaptureError(400, "missing X-ScreenAtlas-Meta header")
+        if len(raw_meta) > 32768:
+            raise CaptureError(400, "X-ScreenAtlas-Meta header is too large")
+        try:
+            # HTTP headers arrive decoded as latin-1; recover UTF-8 if sent directly.
+            meta_text = raw_meta.encode("latin-1").decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            meta_text = raw_meta
+        try:
+            payload = json.loads(meta_text)
+        except ValueError as exc:
+            raise CaptureError(400, "X-ScreenAtlas-Meta is not valid JSON") from exc
+        if not isinstance(payload, dict):
+            raise CaptureError(400, "X-ScreenAtlas-Meta must be a JSON object")
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            raise CaptureError(411, "missing Content-Length")
+        try:
+            length = int(raw_length)
+        except ValueError:
+            raise CaptureError(400, "invalid Content-Length") from None
+        if length <= 0:
+            raise CaptureError(400, "empty capture body")
+        if length > MAX_IMAGE_BYTES:
+            raise CaptureError(413, f"image must be at most {MAX_IMAGE_BYTES // (1024 * 1024)} MiB")
+        data = self.rfile.read(length)
+        if len(data) != length:
+            raise CaptureError(400, "incomplete capture body")
+        return data, payload
 
     def _error(self, status, detail):
         return self._json(status, {"error": "capture failed", "detail": detail})

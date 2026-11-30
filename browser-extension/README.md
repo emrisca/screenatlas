@@ -1,8 +1,8 @@
 # ScreenAtlas Capture extension
 
-A minimal Manifest V3 extension that saves the current tab as a screenshot in a
-local ScreenAtlas library. Nothing runs in the background: a capture happens
-only when you open the popup and click a capture button.
+A minimal Manifest V3 extension that saves the current tab or a batch of URLs as
+screenshots in a local ScreenAtlas library. Nothing runs automatically on pages:
+captures only start when you click a button in the popup.
 
 ## Install
 
@@ -29,24 +29,25 @@ only when you open the popup and click a capture button.
   Chrome's debugging protocol, and briefly shows a browser banner while it
   runs.
 - **Collect from URLs** takes a list of `http://` or `https://` addresses (one
-  per line, any number). It captures three at a time: each gets a new
-  background tab, which is loaded, captured as the viewport or full page, sent
-  to the bridge, and closed before the next page in that batch starts, so a
-  long list never opens more than three tabs. A progress bar shows how many
-  pages have been processed. It never navigates or closes tabs that you already had open, and it
-  does not use your browser session's existing tabs. Tags and notes above apply
-  to every collected capture. Use **Stop** to end after the current page. The
-  local bridge stores progress for queued desktop batches and for URL lists
-  started here, so if the popup closes mid-run, reopen it and click **Resume
-  (N left)** to continue after the URLs already processed. Closing the popup
-  asks the browser to close any tabs the collection opened.
+  per line, any number). When **Skip URLs already in library** is checked
+  (default), it calls `/capture/check-urls` first so exact source URLs already
+  in the catalog are skipped before opening tabs. Remaining URLs run in the
+  extension's background service worker (`background.js`), three workers at a
+  time: each gets a new background tab, which is loaded, captured as the
+  viewport or full page, uploaded as binary `image/png` bytes with an
+  `X-ScreenAtlas-Meta` header, and closed before the next page starts, so at
+  most three collection tabs are open. It never navigates or closes tabs you
+  already had open. Because the loop runs in `background.js`, you can close the
+  popup while it runs; reopening the popup reconnects to the live progress and
+  log, and **Stop** cancels after the active tabs finish. The local bridge also
+  stores queue progress, so if the service worker restarts mid-run, reopening the
+  popup offers **Resume (N left)** to continue from the remaining URLs.
 - **From the desktop app** appears when the ScreenAtlas desktop app queues URLs
-  through its capture bridge. Click **Capture queue** to run the same
-  background-tab capture for those URLs; the run uses the app's capture mode,
-  tags, and notes. Each finished URL is acknowledged to the bridge, so a
-  reopened popup offers **Resume (N left)** instead of starting over, and the
-  queue is cleared only once every URL is done. **Refresh** reloads the queue
-  if the popup was already open when the app sent it. Sending a list from
+  through **Send to extension** in its capture drawer. Click **Capture queue**
+  to run the same background worker for those URLs using the app's capture
+  mode, tags, and notes. Each finished URL is acknowledged to the bridge, and
+  the queue is cleared once every URL is done. **Refresh** reloads the queue if
+  the popup was already open when the app sent it. Sending a list from
   **Collect from URLs** replaces the previous queued batch. Saved progress
   belongs to the running bridge process, so restarting the bridge starts the
   batch over. If the desktop app shows a bridge port other than 8766 (it does
@@ -63,9 +64,10 @@ only when you open the popup and click a capture button.
 - Use the **Capture bridge** field for a non-default host or port. It is not
   saved anywhere.
 
-The extension does not store data, does not use a background service worker,
-and has no content scripts. URL collection uses the same `debugger` permission
-for background tabs and needs no additional permission. It requests only:
+The extension does not persist browser data, has no content scripts, and runs
+its `background.js` service worker only while capturing a user-started batch. URL
+collection uses the same `debugger` permission for background tabs and needs no
+additional permission. It requests only:
 
 | Permission | Why |
 | --- | --- |
@@ -94,7 +96,7 @@ bridge is a same-user trust boundary.
   if the page refuses inspection, the URL you entered and an empty title are
   stored instead. The title and captured pixel dimensions are written to the
   provenance note because the catalog has no dedicated columns for them yet.
-- URL collection is sequential and waits for each load, so a site that never
-  finishes loading blocks that entry until the 30-second timeout. Lazy content
-  and pages that require interaction can be incomplete. Full-page capture still
-  has the 16,000 pixel per-side limit.
+- URL collection runs up to three workers concurrently and waits up to 25 seconds
+  per page load; a slow site blocks only its worker until the timeout. Lazy
+  content and pages that require interaction can be incomplete. Full-page
+  capture still has the 16,000 pixel per-side limit.
