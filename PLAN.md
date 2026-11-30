@@ -19,12 +19,14 @@ A local-first design-reference library for your own screenshots and metadata, ex
 
 ## Proposed architecture
 
-1. **Local library** — user-selected root directory containing original images and a SQLite catalog. Keep binaries out of Git by default.
-2. **Ingestion** — import images from a folder; capture dimensions, file type, hash, and optional user-entered app/platform/screen/flow/tags/notes/source URL. Never infer sensitive metadata without user review.
-3. **Search** — first ship SQLite full-text search plus filters and deterministic ranking. Add optional local visual embeddings later behind a pluggable interface.
-4. **MCP server** — Python server using stdio transport, with tools such as `search_screens`, `get_screen`, `list_apps`, `list_flows`, and `compare_screens`. Return metadata and local file paths; do not copy or expose image bytes unnecessarily.
-5. **Agent skills** — portable skill instructions for searching, inspecting, citing selected references, and synthesizing patterns without claiming a screenshot proves more than it shows.
-6. **Hermes integration** — document the local MCP config; do not modify a user's Hermes configuration automatically.
+1. **Local library** — user-selected root directory, which may be on an external drive, containing original images and a SQLite catalog. Keep binaries out of Git by default. The app must explain that the drive needs to be mounted to use the library and handle a missing drive without damaging data.
+2. **Setup flow** — first-run wizard to create a library or open an existing one, choose a folder (including external storage), validate write/read access, initialize the catalog, and explain backup and privacy behavior. Persist only the selected library path in app settings; allow changing it later without silently moving files.
+3. **Ingestion** — import images from a folder; capture dimensions, file type, hash, and optional user-entered app/platform/screen/flow/tags/notes/source URL. Never infer sensitive metadata without user review.
+4. **Search** — first ship SQLite full-text search plus filters and deterministic ranking. Add optional local visual embeddings later behind a pluggable interface.
+5. **Local interface** — local-only browser UI for a searchable screenshot gallery, detail/edit view, import, and collection browsing. Serve on loopback only by default; make no cloud account or upload required.
+6. **MCP server** — Python server using stdio transport, with tools such as `search_screens`, `get_screen`, `list_apps`, `list_flows`, and `compare_screens`. Return metadata and paths resolved within the selected library root; do not copy or expose image bytes unnecessarily.
+7. **Agent skills** — portable skill instructions for searching, inspecting, citing selected references, and synthesizing patterns without claiming a screenshot proves more than it shows.
+8. **Hermes integration** — document the local MCP config; do not modify a user's Hermes configuration automatically.
 
 ## Milestones
 
@@ -60,9 +62,15 @@ A local-first design-reference library for your own screenshots and metadata, ex
 - [ ] Include guidance to distinguish observed evidence from inference and avoid copying a screen wholesale.
 - [ ] Test skills with representative queries and a small synthetic fixture set.
 
-### 5. Usability and release
-- [ ] Add setup wizard or clear install steps and sample library.
+### 5. Setup and interface
+- [ ] Build a first-run setup wizard to create/open a library, select its location (including an external drive), check access, and explain local storage.
+- [ ] Store the selected library path in app settings; support switching libraries without silently moving or deleting data.
+- [ ] Handle disconnected external drives gracefully and never initialize over an existing library without explicit confirmation.
+- [ ] Build a local browser gallery with search, filters, screenshot detail, metadata editing, and import progress.
+- [ ] Bind the UI to loopback by default; document any future LAN sharing as an explicit opt-in with security warnings.
 - [ ] Add backup/export and restore checks.
+
+### 6. Release readiness
 - [ ] Add privacy/security review, dependency audit, and cross-platform CI.
 - [ ] Publish a v0.1 release with limitations, data format, and migration policy.
 
