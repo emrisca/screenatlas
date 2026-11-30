@@ -241,3 +241,77 @@ class GalleryTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(5)
+
+    def test_cross_site_posts_are_rejected(self):
+        import json
+        form = urlencode({"tags": "hijacked"})
+        response, data = self.request(
+            "POST", "/screens/1", body=form,
+            headers={"Content-Type": "application/x-www-form-urlencoded",
+                     "Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(response.status, 403)
+        self.assertIn(b"cross-site", data)
+        with closing(sqlite3.connect(self.catalog)) as db:
+            self.assertEqual([row[0] for row in db.execute(
+                "SELECT t.name FROM screenshot_tags st JOIN tags t ON t.id = st.tag_id "
+                "WHERE st.screenshot_id = 1")], ["Shopping"])
+
+        response, data = self.request(
+            "POST", "/api/import", body=json.dumps({"folder": str(self.base)}),
+            headers={"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(response.status, 403)
+        self.assertIn(b"cross-site", data)
+
+        response, _ = self.request(
+            "POST", "/screens/1", body=form,
+            headers={"Content-Type": "application/x-www-form-urlencoded",
+                     "Sec-Fetch-Site": "same-origin"})
+        self.assertEqual(response.status, 303)
+
+    def test_json_api_lists_edits_and_imports(self):
+        import json
+        folder = self.base / "api-import"
+        folder.mkdir()
+        (folder / "new.png").write_bytes(PNG_BYTES)
+
+        def call(method, path, body=None, headers=None):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            try:
+                conn.request(method, path, body=body, headers=headers or {})
+                resp = conn.getresponse()
+                return resp.status, resp.read()
+            finally:
+                conn.close()
+
+        status, body = call("GET", "/api/screens?q=cart")
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertEqual(payload["total"], 2)
+        self.assertEqual(len(payload["screens"]), 1)
+        self.assertEqual(payload["screens"][0]["id"], 1)
+        self.assertIn("Shopping", payload["facets"]["tags"])
+
+        status, body = call(
+            "POST",
+            "/api/screens/1",
+            body=json.dumps({"app": "ShopFlow", "tags": ["checkout", "mobile"]}),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        updated = json.loads(body)["screen"]
+        self.assertEqual(updated["app"], "ShopFlow")
+        self.assertEqual(updated["tags"], ["checkout", "mobile"])
+
+        status, body = call(
+            "POST",
+            "/api/import",
+            body=json.dumps({"folder": str(folder)}),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        imported = json.loads(body)
+        self.assertEqual(imported["counts"]["imported"], 1)
+
+        status, body = call("GET", "/api/screens/999")
+        self.assertEqual(status, 404)
+        self.assertIn("error", json.loads(body))

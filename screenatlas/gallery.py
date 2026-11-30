@@ -5,6 +5,7 @@ the Host header, and reads images only through the library's managed
 ``screens/<sha256>.png`` naming convention.
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import re
@@ -25,6 +26,7 @@ DEFAULT_PORT = 8765
 MAX_FORM_BYTES = 64 * 1024
 SCREEN_PATH = re.compile(r"/screens/([1-9][0-9]*)")
 IMAGE_PATH = re.compile(r"/image/([1-9][0-9]*)")
+API_SCREEN_PATH = re.compile(r"/api/screens/([1-9][0-9]*)")
 CAPTURE_NOTE = re.compile(
     r'^Browser capture of (?P<label>.+): (?P<width>[0-9]+)x(?P<height>[0-9]+) px (?P<mode>viewport|full page)\.$')
 IMPORT_STATUSES = ("imported", "duplicate", "skipped", "failed")
@@ -375,11 +377,13 @@ def render_error(message, status="Error"):
 class GalleryHandler(BaseHTTPRequestHandler):
     server_version = "ScreenAtlas"
     sys_version = ""
+    timeout = 30
 
     def do_GET(self):
         if not self._host_allowed():
             return self._error(403, "Forbidden: the Host header is not loopback.")
         parts = urlsplit(self.path)
+        is_api = parts.path.startswith("/api/")
         try:
             if parts.path == "/":
                 params = parse_qs(parts.query, keep_blank_values=True)
@@ -387,6 +391,26 @@ class GalleryHandler(BaseHTTPRequestHandler):
                 return self._html(200, render_index(self.server.root, params, entries, all_entries))
             if parts.path == "/import":
                 return self._html(200, render_import())
+            if parts.path == "/api/screens":
+                params = parse_qs(parts.query, keep_blank_values=True)
+                entries, all_entries = search_entries(self.server.root, params)
+                return self._json(200, {
+                    "root": str(self.server.root),
+                    "total": len(all_entries),
+                    "screens": entries,
+                    "facets": {
+                        "apps": _facets(all_entries, "app"),
+                        "flows": _facets(all_entries, "flow"),
+                        "platforms": _facets(all_entries, "platform"),
+                        "tags": sorted(
+                            {tag for entry in all_entries for tag in entry.get("tags", ()) if isinstance(tag, str)},
+                            key=lambda value: (value.casefold(), value),
+                        ),
+                    },
+                })
+            match = API_SCREEN_PATH.fullmatch(parts.path)
+            if match:
+                return self._api_detail(int(match.group(1)))
             match = SCREEN_PATH.fullmatch(parts.path)
             if match:
                 return self._detail(int(match.group(1)), parse_qs(parts.query))
@@ -395,17 +419,34 @@ class GalleryHandler(BaseHTTPRequestHandler):
                 return self._image(int(match.group(1)))
             if parts.path == "/healthz":
                 return self._send(200, b"ok\n", "text/plain; charset=utf-8")
-            return self._error(404, "Not found.")
+            return self._json_error(404, "Not found.") if is_api else self._error(404, "Not found.")
         except ValueError as exc:
-            return self._error(400, str(exc))
+            return self._json_error(400, str(exc)) if is_api else self._error(400, str(exc))
         except OSError as exc:
-            return self._error(500, f"Cannot read the library: {exc}")
+            msg = f"Cannot read the library: {exc}"
+            return self._json_error(500, msg) if is_api else self._error(500, msg)
 
     def do_POST(self):
         if not self._host_allowed():
             return self._error(403, "Forbidden: the Host header is not loopback.")
         parts = urlsplit(self.path)
+        is_api = parts.path.startswith("/api/")
+        if self._cross_site():
+            message = "Forbidden: cross-site form submissions are rejected."
+            return self._json_error(403, message) if is_api else self._error(403, message)
         try:
+            if parts.path == "/api/import":
+                payload = self._read_json()
+                folder = str(payload.get("folder", "")).strip()
+                if not folder:
+                    raise ValueError("enter a folder path to import")
+                return self._api_import(folder)
+            match = API_SCREEN_PATH.fullmatch(parts.path)
+            if match:
+                payload = self._read_json()
+                screenshot_id = int(match.group(1))
+                self._edit_json(screenshot_id, payload)
+                return self._api_detail(screenshot_id)
             fields = self._read_form()
             if parts.path == "/import":
                 folder = fields.get("folder", [""])[0].strip()
@@ -420,14 +461,20 @@ class GalleryHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            return self._error(404, "Not found.")
+            return self._json_error(404, "Not found.") if is_api else self._error(404, "Not found.")
         except ValueError as exc:
-            return self._error(400, str(exc))
+            return self._json_error(400, str(exc)) if is_api else self._error(400, str(exc))
         except OSError as exc:
-            return self._error(500, f"Cannot update the library: {exc}")
+            msg = f"Cannot update the library: {exc}"
+            return self._json_error(500, msg) if is_api else self._error(500, msg)
 
     def _host_allowed(self):
         return host_allowed(self.headers.get("Host", ""), self.server.server_port)
+
+    def _cross_site(self):
+        # Browsers label cross-site form posts; same-origin pages and local tools omit the header.
+        site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
+        return bool(site) and site not in ("same-origin", "none")
 
     def _stream_import(self, folder):
         source = Path(folder).expanduser()
@@ -510,8 +557,73 @@ class GalleryHandler(BaseHTTPRequestHandler):
             return self._error(404, "This screenshot has no readable managed image.")
         return self._send(200, data, "image/png")
 
+    def _read_json(self):
+        content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        if content_type != "application/json":
+            raise ValueError("unsupported JSON content type")
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            raise ValueError("missing JSON body")
+        try:
+            length = int(raw_length)
+        except ValueError:
+            raise ValueError("invalid JSON body length") from None
+        if length < 0 or length > MAX_FORM_BYTES:
+            raise ValueError("JSON body is too large")
+        try:
+            data = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ValueError(f"invalid JSON body: {exc}") from None
+        if not isinstance(data, dict):
+            raise ValueError("JSON body must be an object")
+        return data
+
+    def _edit_json(self, screenshot_id, payload):
+        allowed = ("app", "flow", "platform", "screen", "notes", "source_url")
+        changes = {}
+        for field in allowed:
+            if field in payload:
+                val = payload[field]
+                changes[field] = (str(val).strip() or None) if val is not None else None
+        raw_tags = payload.get("tags", [])
+        if isinstance(raw_tags, str):
+            tags = [tag.strip() for tag in raw_tags.split(",") if tag.strip()]
+        elif isinstance(raw_tags, list):
+            tags = [str(tag).strip() for tag in raw_tags if str(tag).strip()]
+        else:
+            raise ValueError("tags must be a list or comma-separated string")
+        edit_metadata(self.server.root, screenshot_id, changes, tags)
+
+    def _api_detail(self, screenshot_id):
+        try:
+            entry = read_screenshots(self.server.root, screenshot_id=screenshot_id)[0]
+        except ValueError as exc:
+            if "unknown screenshot ID" in str(exc):
+                return self._json_error(404, f"Unknown screenshot ID: {screenshot_id}")
+            raise
+        return self._json(200, {"screen": entry})
+
+    def _api_import(self, folder):
+        source = Path(folder).expanduser()
+        try:
+            rows = list(import_png_folder(self.server.root, source))
+        except FileNotFoundError:
+            raise ValueError(f"source folder does not exist: {source}") from None
+        counts = dict.fromkeys(IMPORT_STATUSES, 0)
+        results = []
+        for status, name, detail in rows:
+            counts[status] += 1
+            results.append({"status": status, "name": name, "detail": detail})
+        return self._json(200, {"folder": str(source), "counts": counts, "results": results})
+
     def _html(self, status, text):
         return self._send(status, text.encode("utf-8"), "text/html; charset=utf-8")
+
+    def _json(self, status, payload):
+        return self._send(status, json.dumps(payload).encode("utf-8"), "application/json; charset=utf-8")
+
+    def _json_error(self, status, message):
+        return self._json(status, {"error": message})
 
     def _error(self, status, message):
         label = "Forbidden" if status == 403 else "Not found" if status == 404 else "Request failed"

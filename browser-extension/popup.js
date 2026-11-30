@@ -94,15 +94,25 @@ async function screenshotFromTarget(target, full) {
     throw new Error(`This page is ${width}×${height} CSS pixels; full-page capture is limited to ` +
       `${MAX_FULL_PAGE_SIDE} pixels per side. Capture the viewport instead.`);
   }
-  const shot = await chrome.debugger.sendCommand(target, "Page.captureScreenshot", {
-    format: "png",
-    captureBeyondViewport: true,
-    clip: { x: 0, y: 0, width, height, scale: 1 },
+  await chrome.debugger.sendCommand(target, "Emulation.setDeviceMetricsOverride", {
+    width,
+    height,
+    deviceScaleFactor: 1,
+    mobile: false,
   });
-  if (!shot || !shot.data) {
-    throw new Error("The browser returned no image data.");
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const shot = await chrome.debugger.sendCommand(target, "Page.captureScreenshot", {
+      format: "png",
+      captureBeyondViewport: true,
+    });
+    if (!shot || !shot.data) {
+      throw new Error("The browser returned no image data.");
+    }
+    return { base64: shot.data, fullPage: true };
+  } finally {
+    await chrome.debugger.sendCommand(target, "Emulation.clearDeviceMetricsOverride").catch(() => {});
   }
-  return { base64: shot.data, fullPage: true };
 }
 
 async function fullPageImage() {

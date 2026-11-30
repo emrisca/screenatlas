@@ -35,8 +35,8 @@ A local-first design-reference library for your own screenshots and metadata, ex
 ### 0. Project foundation
 - [x] Create public repository and local project directory.
 - [x] Document scope, architecture, milestones, privacy, and acceptance criteria.
-- [ ] Choose packaging and supported Python version; add `pyproject.toml`.
-- [ ] Add license, contribution guide, and issue templates.
+- [x] Choose packaging and supported Python version; add `pyproject.toml`. (setuptools, Python 3.11+, `screenatlas` command.)
+- [ ] Add a contribution guide and issue templates. (MIT license added in `LICENSE`.)
 
 ### 1. Catalog and ingestion
 - [x] Define SQLite schema and migrations for screenshots, apps, flows, tags, and provenance.
@@ -82,8 +82,14 @@ A local-first design-reference library for your own screenshots and metadata, ex
 - [x] Handle unsupported pages, blocked captures, and browser disconnects with clear errors; never claim a partial capture is complete. (Browser errors and bridge failures are shown in the popup; the server rejects malformed, incomplete, oversized, unpaired, or v1-catalog captures without writing. Fixed or lazy full-page content can still be missing from an otherwise valid image, which the docs state.)
 
 ### 7. Release readiness
-- [ ] Add privacy/security review, dependency audit, and cross-platform CI.
+- [x] Add privacy/security review, dependency audit, and cross-platform CI. (Review and accepted risks in `docs/security-review.md`; GitHub Actions runs the suite on Linux, Windows, and macOS with Python 3.11 and 3.13.)
 - [ ] Publish a v0.1 release with limitations, data format, and migration policy.
+
+### 8. Desktop shell (Tauri + React)
+- [x] Scaffold a thin Tauri v2 + React desktop app in `desktop/` that wraps `python -m screenatlas serve` and `capture` over loopback without duplicating catalog, import, or MCP logic.
+- [x] Add native folder pickers for opening/creating a library and importing PNG folders, plus search, facet filters, metadata editing, and side-by-side comparison.
+- [x] Add an in-app **Capture URL** window (WebView2 on Windows) for user-triggered viewport and full-page captures without needing the browser extension.
+- [ ] Package standalone desktop installers with a bundled Python runtime (post-v0.1).
 
 ## Initial acceptance criteria
 

@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "screenatlas"
+version = "0.1.0"
+description = "Local-first screenshot catalog with search, a loopback gallery, browser capture, and an optional MCP server"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "ScreenAtlas contributors" }]
+keywords = ["screenshots", "design-references", "sqlite", "mcp", "local-first"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Multimedia :: Graphics",
+]
+dependencies = []
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.30,<2"]
+similarity = ["Pillow>=9.1"]
+
+[project.scripts]
+screenatlas = "screenatlas.__main__:main"
+
+[tool.setuptools]
+packages = ["screenatlas"]

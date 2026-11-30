@@ -253,6 +253,12 @@ class CaptureTests(unittest.TestCase):
                          'id="stop"', 'id="progress"'):
             self.assertIn(required, page)
 
+    def test_desktop_capture_posts_the_bridge_image_field(self):
+        source = (REPO_ROOT / "desktop" / "src-tauri" / "src" / "lib.rs").read_text(encoding="utf-8")
+        self.assertIn('"image": shot_b64', source)
+        self.assertNotIn("image_base64", source)
+        self.assertNotIn("viewport_width", source)
+
     def test_capture_command_is_available(self):
         result = subprocess.run([sys.executable, "-B", "-m", "screenatlas", "--help"],
                                 cwd=REPO_ROOT, capture_output=True, text=True)

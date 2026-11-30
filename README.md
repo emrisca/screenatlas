@@ -4,6 +4,16 @@ A local-first, personal UI screenshot library with searchable metadata, an MCP s
 
 The project is at an early stage. It is intended for screenshots and data you own or are authorized to use. The core design goal is to keep the library on your machine and avoid uploading screenshots by default.
 
+## Install
+
+Python 3.11 or later is required. From the repository root, install the package and its `screenatlas` command:
+
+```sh
+python -m pip install .
+```
+
+Add the optional extras when you need them: `python -m pip install ".[mcp,similarity]"` installs the MCP SDK and Pillow. The commands below also work without installing, as `python -m screenatlas ...` from the repository root.
+
 ## Initialize a local catalog
 
 From the repository root, run:
@@ -133,4 +143,26 @@ mcp_servers:
 
 The server rejects symlink or reparse-point components and verifies the opened catalog's identity before reading a fresh in-memory snapshot for each request. It supports app-created v1 and v2 catalogs in rollback-journal mode, with completed edits between requests. WAL-mode catalogs and any journal, WAL, or shared-memory sidecar are rejected; close other programs and resolve the catalog's journal state before starting or querying. Python 3.11 or later with SQLite deserialization support is required. Snapshot memory use grows with catalog size. Detected concurrent modification is rejected, but arbitrary in-place filesystem mutation cannot be ruled out: keep the library stable while a request runs. Restart the server after deliberately replacing the library or catalog.
 
+## Desktop app (Tauri + React)
+
+An optional thin desktop shell lives in `desktop/` (Tauri v2 + React + TypeScript). It spawns `python -m screenatlas serve` and `capture` over `127.0.0.1` without duplicating catalog, import, or MCP logic, and adds:
+
+- Native folder pickers for opening or initializing a local library (including external drives) and importing PNG folders.
+- Search, FTS5 expression mode, facet filters, metadata editing, and side-by-side comparison.
+- A built-in **Capture URL** window (`Open URL`, `Capture Viewport`, and `Capture Full Page` via WebView2 on Windows) that saves directly to the active library and auto-refreshes the gallery while the capture bridge is active. Use `browser-extension/` if you prefer capturing tabs already open in Chrome/Edge.
+
+```sh
+cd desktop
+npm install
+npm run tauri dev
+```
+
 Milestones and acceptance criteria are tracked in `PLAN.md`.
+
+## Security review
+
+The Milestone 7 privacy and security review records the reviewed surfaces, fixed findings, accepted risks, and the dependency audit in [docs/security-review.md](docs/security-review.md).
+
+## License
+
+MIT; see [LICENSE](LICENSE). Screenshots and metadata you import are your own data and are not part of this repository or its license.

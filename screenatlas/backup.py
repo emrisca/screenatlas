@@ -19,6 +19,11 @@ MANIFEST_NAME = "manifest.json"
 IMAGE_NAME = re.compile(r"screens/[0-9a-f]{64}\.png")
 
 
+def _real(path):
+    """Resolve links so a containment check cannot be bypassed by a symlink."""
+    return Path(os.path.realpath(path))
+
+
 def _sha256(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -39,7 +44,8 @@ def backup_library(root, destination):
     root = Path(os.path.abspath(root))
     require_catalog_with_identity(root)
     destination = Path(os.path.abspath(destination))
-    if destination == root or root in destination.parents:
+    real_root, real_destination = _real(root), _real(destination)
+    if real_destination == real_root or real_root in real_destination.parents:
         raise ValueError("backup destination must be outside the library folder")
     if destination.exists():
         if not destination.is_dir() or any(destination.iterdir()):
@@ -126,7 +132,9 @@ def restore_backup(source, destination):
     """Restore a verified backup into a new or empty folder, re-checking every byte."""
     source = Path(os.path.abspath(source))
     destination = Path(os.path.abspath(destination))
-    if destination == source or source in destination.parents or destination in source.parents:
+    real_source, real_destination = _real(source), _real(destination)
+    if (real_destination == real_source or real_source in real_destination.parents
+            or real_destination in real_source.parents):
         raise ValueError("restore destination must be outside the backup folder")
     if destination.exists():
         info = destination.lstat()

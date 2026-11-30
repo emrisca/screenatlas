@@ -187,6 +187,7 @@ def store_capture(root, payload):
 class CaptureHandler(BaseHTTPRequestHandler):
     server_version = "ScreenAtlasCapture"
     sys_version = ""
+    timeout = 30
 
     def do_GET(self):
         if not self._host_allowed():

@@ -89,6 +89,32 @@ class BackupTests(unittest.TestCase):
         self.assertEqual((occupied / "keep.txt").read_text(encoding="utf-8"), "keep")
         self.assertFalse((self.root / "nested").exists())
 
+    def test_destination_symlink_cannot_point_inside_the_library(self):
+        link = self.base / "library-link"
+        try:
+            link.symlink_to(self.root, target_is_directory=True)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Windows does not grant symlink creation privilege")
+            raise
+        with self.assertRaisesRegex(ValueError, "outside the library"):
+            backup_library(self.root, link)
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()),
+                         ["catalog.sqlite3", "screens"])
+
+    def test_restore_destination_symlink_cannot_point_inside_the_backup(self):
+        destination = self.base / "backup"
+        backup_library(self.root, destination)
+        link = self.base / "backup-link"
+        try:
+            link.symlink_to(destination, target_is_directory=True)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Windows does not grant symlink creation privilege")
+            raise
+        with self.assertRaisesRegex(ValueError, "outside the backup"):
+            restore_backup(destination, link)
+
     def test_restore_recreates_a_usable_library(self):
         destination = self.base / "backup"
         backup_library(self.root, destination)

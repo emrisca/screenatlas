@@ -1,0 +1,1 @@
+"""ScreenAtlas test suite."""

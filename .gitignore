@@ -19,3 +19,9 @@ build/
 .mypy_cache/
 .DS_Store
 Thumbs.db
+
+# Desktop app (Tauri + React)
+desktop/node_modules/
+desktop/dist/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
