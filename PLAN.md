@@ -27,7 +27,8 @@ A local-first design-reference library for your own screenshots and metadata, ex
 6. **Browser capture** — user-initiated capture of a page from a browser session the user has already signed into, via an explicit local browser integration. Capture the rendered viewport or full page and save it into the selected library with URL, title, timestamp, and optional notes. Do not collect passwords, cookies, tokens, or browser storage; do not bypass site access controls. Make the scope visible and require the user to trigger each capture.
 7. **MCP server** — Python server using stdio transport, with tools such as `search_screens`, `get_screen`, `list_apps`, `list_flows`, and `compare_screens`. Return metadata and paths resolved within the selected library root; do not copy or expose image bytes unnecessarily.
 8. **Agent skills** — portable skill instructions for searching, inspecting, citing selected references, and synthesizing patterns without claiming a screenshot proves more than it shows.
-9. **Hermes integration** — document the local MCP config; do not modify a user's Hermes configuration automatically.
+9. **Model-assisted workflow** — an MCP-capable model discovers the library tools, searches with the user's design intent, receives relevant metadata and local screenshot references, inspects the selected screenshots when the client supports image viewing, then compares patterns and reports conclusions with reference IDs. Skills provide the repeatable workflow and constraints; the MCP server provides the data/actions. The interface must explain that image visibility depends on the connected model/client and never imply the model can see a file it only received as a path.
+10. **Hermes integration** — document the local MCP config and skill installation/use; do not modify a user's Hermes configuration automatically.
 
 ## Milestones
 
@@ -57,10 +58,12 @@ A local-first design-reference library for your own screenshots and metadata, ex
 - [ ] Avoid arbitrary filesystem access; make write operations opt-in and narrowly scoped.
 - [ ] Add tool-level tests and a documented Hermes configuration example.
 
-### 4. Skills and workflows
-- [ ] Create skills for reference search, pattern comparison, and design critique.
-- [ ] Require agents to cite local reference IDs/metadata in conclusions.
-- [ ] Include guidance to distinguish observed evidence from inference and avoid copying a screen wholesale.
+### 4. Skills and model workflows
+- [ ] Create skills for reference search, pattern comparison, and design critique, with explicit prompts/examples showing how an MCP-capable model uses the tools.
+- [ ] Document the end-to-end path: user asks → model searches → user/model selects references → client supplies viewable screenshots → model analyzes → response cites stable reference IDs.
+- [ ] Define MCP tool schemas, result fields, pagination, errors, and image/path behavior in user-facing docs.
+- [ ] Require agents to cite local reference IDs/metadata in conclusions and distinguish observations from inferences.
+- [ ] State client/model limitations clearly: local paths alone do not guarantee the model can inspect image pixels; provide an image-capable route only where supported and approved.
 - [ ] Test skills with representative queries and a small synthetic fixture set.
 
 ### 5. Setup and interface
