@@ -1,4 +1,6 @@
 from contextlib import closing
+import base64
+import hashlib
 import importlib.util
 import json
 import os
@@ -13,6 +15,9 @@ import unittest
 from unittest.mock import patch
 
 from screenatlas import library
+
+PNG_BYTES = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PzWvWQAAAABJRU5ErkJggg==")
 
 
 SDK_AVAILABLE = importlib.util.find_spec("mcp") is not None
@@ -103,6 +108,56 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(response.isError)
         self.assertEqual(self.catalog.read_bytes(), before)
         self.assertEqual(list(self.root.iterdir()), [self.catalog])
+
+    async def test_opt_in_image_tool_returns_pixels_and_refuses_unsafe_paths(self):
+        (self.root / "screens").mkdir()
+        (self.root / "screens" / "real.png").write_bytes(PNG_BYTES)
+        with closing(sqlite3.connect(self.catalog)) as db, db:
+            db.execute("INSERT INTO screenshots VALUES (9, 'screens/real.png', ?)",
+                       (hashlib.sha256(PNG_BYTES).hexdigest(),))
+        params = StdioServerParameters(command=sys.executable,
+                                       args=["-B", "-m", "screenatlas.mcp_server", str(self.root), "--allow-images"],
+                                       cwd=REPO_ROOT)
+        before = self.catalog.read_bytes()
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as client:
+                await client.initialize()
+                tools = await client.list_tools()
+                self.assertIn("get_screen_image", {tool.name for tool in tools.tools})
+                image_tool = next(tool for tool in tools.tools if tool.name == "get_screen_image")
+                self.assertEqual(image_tool.inputSchema["required"], ["screenshot_id"])
+                self.assertEqual(image_tool.inputSchema["properties"]["screenshot_id"]["minimum"], 1)
+                self.assertTrue(image_tool.annotations.readOnlyHint)
+
+                result = await client.call_tool("get_screen_image", {"screenshot_id": 9})
+                self.assertFalse(result.isError)
+                self.assertEqual(len(result.content), 1)
+                block = result.content[0]
+                self.assertEqual(block.type, "image")
+                self.assertEqual(block.mimeType, "image/png")
+                self.assertEqual(base64.b64decode(block.data), PNG_BYTES)
+
+                escaped = await client.call_tool("get_screen_image", {"screenshot_id": 5})
+                self.assertTrue(escaped.isError)
+                self.assertIn("escapes the library", escaped.content[0].text)
+                for id_number in (0, 999):
+                    response = await client.call_tool("get_screen_image", {"screenshot_id": id_number})
+                    self.assertTrue(response.isError)
+
+                (self.root / "screens" / "real.png").write_bytes(PNG_BYTES + b"tampered")
+                tampered = await client.call_tool("get_screen_image", {"screenshot_id": 9})
+                self.assertTrue(tampered.isError)
+                self.assertIn("do not match the recorded digest", tampered.content[0].text)
+        self.assertEqual(self.catalog.read_bytes(), before)
+
+    async def test_image_tool_is_absent_without_the_flag(self):
+        params = StdioServerParameters(command=sys.executable,
+                                       args=["-B", "-m", "screenatlas.mcp_server", str(self.root)], cwd=REPO_ROOT)
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as client:
+                await client.initialize()
+                names = {tool.name for tool in (await client.list_tools()).tools}
+                self.assertEqual(names, {"search_screens", "get_screen", "list_facets", "compare_metadata"})
 
     async def test_invalid_library_fails_before_stdio(self):
         result = subprocess.run([sys.executable, "-B", "-m", "screenatlas.mcp_server", str(self.root / "missing")],
@@ -200,6 +255,57 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                 result = await client.call_tool("list_facets", {})
                 self.assertTrue(result.isError)
                 self.assertIn("symlink or reparse", result.content[0].text)
+
+
+class ImageReadTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / "library"
+        (self.root / "screens").mkdir(parents=True)
+        self.image = self.root / "screens" / "one.png"
+        self.image.write_bytes(PNG_BYTES)
+
+    def test_reads_matching_bytes_and_rejects_symlink_or_tamper(self):
+        from screenatlas.mcp_server import read_image_bytes
+        digest = hashlib.sha256(PNG_BYTES).hexdigest()
+        self.assertEqual(read_image_bytes(self.root, "screens/one.png", digest), PNG_BYTES)
+        with self.assertRaisesRegex(ValueError, "do not match"):
+            read_image_bytes(self.root, "screens/one.png", "0" * 64)
+        with self.assertRaisesRegex(ValueError, "escapes the library"):
+            read_image_bytes(self.root, "../one.png")
+        with self.assertRaisesRegex(ValueError, "must be relative"):
+            read_image_bytes(self.root, str(self.image))
+        if os.name == "nt":
+            with self.assertRaisesRegex(ValueError, "must be relative"):
+                read_image_bytes(self.root, "C:/screens/one.png")
+        with self.assertRaisesRegex(ValueError, "not a regular file"):
+            read_image_bytes(self.root, "screens")
+        link = self.root / "screens" / "link.png"
+        try:
+            link.symlink_to(self.root.parent / "outside.png")
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                return
+            raise
+        with self.assertRaisesRegex(ValueError, "unreadable"):
+            read_image_bytes(self.root, "screens/link.png")
+
+    def test_rejects_oversized_empty_and_unsupported_files(self):
+        from screenatlas.mcp_server import read_image_bytes
+        self.image.write_bytes(PNG_BYTES)
+        with patch("screenatlas.mcp_server.MAX_IMAGE_BYTES", 8):
+            with self.assertRaisesRegex(ValueError, "exceeds"):
+                read_image_bytes(self.root, "screens/one.png")
+        self.image.write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "is empty"):
+            read_image_bytes(self.root, "screens/one.png")
+        from screenatlas.mcp_server import _image_format
+        with self.assertRaisesRegex(ValueError, "unsupported image format"):
+            _image_format(b"GIF89a")
+        self.assertEqual(_image_format(PNG_BYTES), "png")
+        self.assertEqual(_image_format(b"\xff\xd8\xff\xe0rest"), "jpeg")
+        self.assertEqual(_image_format(b"RIFF\x00\x00\x00\x00WEBPVP8 "), "webp")
 
 
 class BoundCatalogTests(unittest.TestCase):

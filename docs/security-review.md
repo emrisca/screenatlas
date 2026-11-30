@@ -11,7 +11,7 @@ Manual review of every HTTP handler, filesystem boundary, and process boundary, 
 - The gallery (`serve`), the capture bridge (`capture`), and the MCP server bind `127.0.0.1` and never listen on other interfaces. The gallery and bridge reject non-loopback `Host` headers, which blocks DNS-rebinding requests, and send `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, and a restrictive `Content-Security-Policy`.
 - Image reads resolve only through the managed `screens/<sha256>.png` convention; catalog paths are never used as file paths.
 - Gallery output is HTML-escaped; capture source links are emitted only for `http`, `https`, and `file` schemes.
-- Core functionality makes no outbound network requests. The MCP server serves one explicitly supplied catalog over stdio and withholds image paths and bytes.
+- Core functionality makes no outbound network requests. The MCP server serves one explicitly supplied catalog over stdio and withholds image paths and bytes unless it is started with `--allow-images`; that flag adds `get_screen_image`, which reads a regular file below the bound root without following a final link, verifies it against the catalog SHA-256, caps it at 16 MiB, and sends the bytes only over the client's own stdio connection.
 - The extension requests only `activeTab`, `debugger`, and `http://127.0.0.1/*`; it has no content scripts, service worker, or stored data.
 
 ## Findings fixed in this review

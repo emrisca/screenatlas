@@ -2,6 +2,12 @@
 
 All notable changes to ScreenAtlas are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Opt-in MCP image delivery: starting the server with `--allow-images` registers `get_screen_image`, which returns one screenshot's PNG, JPEG, or WebP pixels as MCP image content. Paths stay confined to the bound library, bytes are checked against the catalog SHA-256, and files over 16 MiB are refused. The default server still returns metadata only.
+
 ## [0.1.0] - 2026-11-30
 
 First alpha release. Intended for local, personal screenshot libraries and data you are authorized to use.

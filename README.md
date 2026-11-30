@@ -111,6 +111,8 @@ Version 0.1.0 is an alpha release. The catalog, CLI, search, local gallery, brow
 
 Install the optional Python SDK in the Python environment used to run the server: `python -m pip install "mcp>=1.30,<2"`. Start it from an MCP client as `python -m screenatlas.mcp_server "library-directory"`, with the repository available on that Python environment's module path. Each process serves only that explicitly supplied library over stdio. The read-only `search_screens` and `get_screen` tools return catalog metadata without image bytes or image paths. `search_screens` performs literal case-insensitive matching and defaults to 20 results, with a maximum of 100. Both v1 and v2 catalogs are supported. Keep the library unchanged by other programs while serving it. A client receiving metadata cannot infer that it can see the screenshot pixels.
 
+Image access is a separate opt-in: start the server with `--allow-images` to add `get_screen_image`, which returns one screenshot's pixels as MCP image content. The tool only serves PNG, JPEG, or WebP files below the bound library, refuses paths outside it, verifies the bytes against the catalog's SHA-256, and refuses files over 16 MiB. Without the flag the tool is not registered and the server stays metadata-only.
+
 ### Connecting an agent harness
 
 ScreenAtlas uses standard local MCP stdio, rather than depending on one agent harness. For a harness that can launch a local stdio MCP server, map these values to that harness's own configuration format:
@@ -118,7 +120,7 @@ ScreenAtlas uses standard local MCP stdio, rather than depending on one agent ha
 | Setting | Value |
 | --- | --- |
 | Command | Absolute path to the Python interpreter with the optional MCP SDK installed |
-| Arguments | `-B`, `-m`, `screenatlas.mcp_server`, then the absolute path to the existing library |
+| Arguments | `-B`, `-m`, `screenatlas.mcp_server`, then the absolute path to the existing library; append `--allow-images` only if the client should receive screenshot pixels |
 | Environment | Set `PYTHONPATH` to the absolute checkout directory containing the `screenatlas` package, unless that package is already installed in the interpreter environment |
 
 Use paths accessible to the machine running the harness. Consult that harness's documentation for how to enter these settings; ScreenAtlas does not change harness configuration. Harnesses without local MCP stdio support cannot use this server directly. The protocol connection has been tested with the Python MCP SDK client, not every harness.
@@ -129,7 +131,7 @@ Repository-local workflow guides cover [reference search](skills/screenatlas-ref
 
 See the [MCP tool contract and example workflow](docs/mcp-workflow.md) for schemas, result fields, limits, errors, and a copyable prompt for [manually supplying an ID-labeled image](docs/mcp-workflow.md#manually-supply-an-image) when the harness supports it.
 
-`list_facets` lists distinct app, flow, platform and tag values used by catalog entries, sorted case-insensitively with a deterministic tie-break. `compare_metadata` returns metadata in ID order for 2 to 20 distinct positive IDs; unknown or repeated IDs are errors. Version 1 catalogs have empty facets and comparisons return their available base fields. Neither tool returns image paths or bytes.
+`list_facets` lists distinct app, flow, platform and tag values used by catalog entries, sorted case-insensitively with a deterministic tie-break. `compare_metadata` returns metadata in ID order for 2 to 20 distinct positive IDs; unknown or repeated IDs are errors. Version 1 catalogs have empty facets and comparisons return their available base fields. Neither tool returns image paths or bytes. When `--allow-images` is set, `get_screen_image` takes one positive ID and returns the image itself; the harness then receives the pixels and may describe them.
 
 ### Example: Hermes
 

@@ -1,5 +1,6 @@
 """Optional read-only MCP server bound to one explicitly selected library."""
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import sqlite3
@@ -14,6 +15,64 @@ from .browse import read_screenshots_from_db
 def _public_entry(entry):
     # Catalog paths are untrusted data, and no tool needs to expose file paths.
     return {key: value for key, value in entry.items() if key != "relative_path"}
+
+
+# Image delivery is opt-in at server start and bounded; a catalog path is only
+# opened after it is proven to stay inside the bound library root.
+MAX_IMAGE_BYTES = 16 * 1024 * 1024
+
+
+def _image_format(data):
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    raise ValueError("unsupported image format; expected PNG, JPEG, or WebP")
+
+
+def read_image_bytes(root, relative_path, expected_sha256=None):
+    """Read one regular image below `root`, never following a final link."""
+    if not isinstance(relative_path, str) or not relative_path:
+        raise ValueError("catalog entry has no image path")
+    candidate = Path(relative_path)
+    if candidate.is_absolute() or candidate.drive:
+        raise ValueError("catalog image path must be relative")
+    if os.pardir in candidate.parts:
+        raise ValueError("catalog image path escapes the library")
+    target = Path(root) / candidate
+    try:
+        parent = target.parent.resolve(strict=True)
+    except OSError:
+        raise ValueError("catalog image path does not exist") from None
+    root = Path(root).resolve()
+    if not parent.is_relative_to(root):
+        raise ValueError("catalog image path escapes the library")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError as exc:
+        raise ValueError(f"catalog image is unreadable: {exc.strerror or exc}") from None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400):
+            raise ValueError("catalog image is not a regular file")
+        if info.st_size > MAX_IMAGE_BYTES:
+            raise ValueError(f"catalog image exceeds {MAX_IMAGE_BYTES // (1024 * 1024)} MiB")
+        with os.fdopen(fd, "rb") as file:
+            fd = -1
+            data = file.read(MAX_IMAGE_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError(f"catalog image exceeds {MAX_IMAGE_BYTES // (1024 * 1024)} MiB")
+    if not data:
+        raise ValueError("catalog image is empty")
+    if expected_sha256 and hashlib.sha256(data).hexdigest() != expected_sha256:
+        raise ValueError("catalog image bytes do not match the recorded digest")
+    return data
 
 
 class BoundCatalog:
@@ -90,9 +149,9 @@ class BoundCatalog:
             raise ValueError(f"MCP snapshot requires no journal or WAL sidecars: {sidecar.name}")
 
 
-def create_server(root):
+def create_server(root, allow_images=False):
     try:
-        from mcp.server.fastmcp import FastMCP
+        from mcp.server.fastmcp import FastMCP, Image
         from mcp.types import ToolAnnotations
         from pydantic import Field
     except ImportError as exc:
@@ -127,6 +186,14 @@ def create_server(root):
                                 key=lambda value: (value.casefold(), value))
         return facets
 
+    if allow_images:
+        @server.tool(annotations=read_only)
+        def get_screen_image(screenshot_id: Annotated[int, Field(ge=1)]):
+            """Return one screenshot's pixels as image content. Enabled with --allow-images; metadata stays the default."""
+            entry = catalog.read(screenshot_id=screenshot_id)[0]
+            data = read_image_bytes(catalog.root, entry.get("relative_path"), entry.get("sha256"))
+            return Image(data=data, format=_image_format(data))
+
     @server.tool(annotations=read_only, structured_output=True)
     def compare_metadata(screenshot_ids: Annotated[list[Annotated[int, Field(strict=True, ge=1)]],
                                                      Field(min_length=2, max_length=20)]) -> dict[str, Any]:
@@ -146,9 +213,11 @@ def create_server(root):
 def main():
     parser = argparse.ArgumentParser(description="Serve one local ScreenAtlas catalog over MCP stdio")
     parser.add_argument("root", type=Path, help="existing ScreenAtlas library directory")
+    parser.add_argument("--allow-images", action="store_true",
+                        help="expose get_screen_image, which returns screenshot pixels instead of metadata only")
     args = parser.parse_args()
     try:
-        server = create_server(args.root)
+        server = create_server(args.root, allow_images=args.allow_images)
         server.run(transport="stdio")
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"screenatlas MCP: {exc}", file=sys.stderr)

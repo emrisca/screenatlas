@@ -57,6 +57,7 @@ A local-first design-reference library for your own screenshots and metadata, ex
 - [x] Validate all requested IDs and paths against the configured library root. (MCP snapshot assumes no concurrent in-place mutation.)
 - [x] Avoid arbitrary filesystem access; make write operations opt-in and narrowly scoped. (MCP is read-only.)
 - [x] Add tool-level tests and generic stdio launch guidance, including a documented Hermes configuration example.
+- [x] Add an opt-in image tool: `--allow-images` registers `get_screen_image`, which keeps paths inside the bound library, verifies the catalog digest, and caps files at 16 MiB. The default server stays metadata-only.
 
 ### 4. Skills and model workflows
 - [x] Create skills for reference search, pattern comparison, and design critique, with explicit prompts/examples showing how an MCP-capable model uses the tools.
@@ -119,7 +120,7 @@ Resolved choices (setuptools, Python 3.11+, a local browser gallery, and the MIT
 ## After v0.1
 
 - Package standalone desktop installers with a bundled Python runtime (Milestone 8).
-- Design an explicit, opt-in image-delivery route for MCP; the current server returns metadata only.
+- Extend the opt-in image route (no thumbnailing, multi-image responses, or client-specific negotiation yet); the default server still returns metadata only.
 - Consider opt-in LAN sharing with security warnings; loopback only today.
 - Evaluate semantic visual embeddings behind a pluggable interface.
 - Exercise the browser extension and desktop shell in a live session and record the result, replacing the documentation-based claims.

@@ -63,7 +63,7 @@ Start with `python -m screenatlas setup` to create or open a library and remembe
 
 ### MCP and harnesses
 
-- The MCP server returns metadata only: no image paths and no image bytes. Any image inspection needs a separate, user-initiated route in the harness.
+- The MCP server returns metadata only by default: no image paths and no image bytes. Starting it with `--allow-images` adds `get_screen_image`, which sends one screenshot's pixels to the connected client, capped at 16 MiB and verified against the catalog digest; use it only when the client is authorized to receive those images.
 - The server supports rollback-journal catalogs only and refuses WAL mode or journal/WAL/shared-memory sidecars.
 - The protocol was tested with the Python MCP SDK client, not every harness. The Hermes example is documentation, not a verified live connection.
 - The workflow evaluation is a same-assistant self-evaluation on a synthetic catalog; independent agents and other harnesses remain unverified.
