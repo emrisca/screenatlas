@@ -23,6 +23,10 @@
   .error { color: #c53030; }
   .fine { font-size: 11px; color: #777; margin-top: .75rem; }
   #page { word-break: break-word; }
+  #bar-wrap { display: flex; align-items: center; gap: .5rem; margin: .5rem 0; }
+  #bar-wrap[hidden] { display: none; }
+  #bar-wrap progress { flex: 1; height: .75rem; }
+  #bar-label { font-size: 11px; white-space: nowrap; }
   #progress { max-height: 9rem; overflow-y: auto; font-size: 11px; line-height: 1.5;
     border: 1px solid #8884; border-radius: .3rem; padding: .35rem .5rem; word-break: break-word; }
   #progress:empty { display: none; }
@@ -44,12 +48,25 @@
 </div>
 <p id="status" class="muted" role="status"></p>
 
+<div id="batch">
+  <hr>
+  <h2>From the desktop app</h2>
+  <p id="batch-info" class="muted">Checking the queue…</p>
+  <div class="row">
+    <button id="batch-run">Capture queue</button>
+    <button id="batch-refresh" class="secondary">Refresh</button>
+  </div>
+</div>
+
 <hr>
 <h2>Collect from URLs</h2>
 <p class="fine">Each URL opens in a background tab, is captured with the debugging protocol,
 and then the tab closes. Keep this popup open while it runs. The tags and notes above apply
-to every capture.</p>
-<label>URLs (one per line, max 25)
+to every capture. Any number of URLs is accepted; pages are captured a few at a time, so only
+three background tabs are open even for a long list. Progress is stored by the local bridge, so if
+this popup closes or the browser slows down, reopen it and click Resume to continue where it stopped.
+Sending a list replaces the previous batch, including one queued by the desktop app.</p>
+<label>URLs (one per line)
   <textarea id="urls" rows="3" spellcheck="false"
     placeholder="https://example.com/pricing&#10;https://example.com/login"></textarea>
 </label>
@@ -62,6 +79,10 @@ to every capture.</p>
 <div class="row">
   <button id="collect">Collect URLs</button>
   <button id="stop" class="secondary" disabled>Stop</button>
+</div>
+<div id="bar-wrap" hidden>
+  <progress id="bar" max="1" value="0"></progress>
+  <span id="bar-label" class="muted">0 / 0 processed</span>
 </div>
 <div id="progress" role="log" aria-live="polite"></div>
 

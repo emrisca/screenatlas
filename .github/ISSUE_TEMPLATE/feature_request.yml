@@ -1,0 +1,52 @@
+name: Feature request
+description: Propose a focused addition or change
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ScreenAtlas stays local-first: no uploads, no telemetry, and no cloud account for core features.
+        Check `PLAN.md` first; features listed under "After v0.1" are already known.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe the workflow that is difficult today, with a concrete example.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: What should the CLI, gallery, extension, desktop app, or MCP server do?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing commands, scripts, or workflow changes that could solve the same problem.
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Affected surface
+      options:
+        - CLI
+        - Local gallery
+        - Browser extension
+        - Desktop app (Tauri)
+        - MCP server
+        - Backup or restore
+        - Documentation
+        - Packaging or release
+    validations:
+      required: true
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Constraints
+      options:
+        - label: This can work without outbound network requests or cloud services.
+          required: true
+        - label: This does not require reading browser cookies, credentials, tokens, or storage.
+          required: true

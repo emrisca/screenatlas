@@ -1,17 +1,30 @@
 from contextlib import closing
 from pathlib import Path
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import zlib
 
 from screenatlas import library
+from screenatlas.metadata import find_duplicate_groups
 from tests.test_import import PNG_BYTES
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _png(pixel):
+    """Build a valid 1x1 RGB PNG, so each test file has a distinct SHA-256."""
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data +
+                struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+    header = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) +
+            chunk(b"IDAT", zlib.compress(b"\x00" + pixel)) + chunk(b"IEND", b""))
 
 
 class MetadataTests(unittest.TestCase):
@@ -65,6 +78,67 @@ class MetadataTests(unittest.TestCase):
         self.assertEqual(list((self.root / "screens").iterdir()), [image])
         with closing(sqlite3.connect(self.catalog)) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM screenshots").fetchone(), (1,))
+
+    def test_delete_screenshot_removes_rows_and_managed_image(self):
+        from screenatlas.metadata import delete_screenshot
+
+        self.assertEqual(self.command("edit", self.root, 1, "--tag", "one",
+                                      "--source-url", "https://example.test/a").returncode, 0)
+        image = next((self.root / "screens").iterdir())
+        result = delete_screenshot(self.root, 1)
+        self.assertEqual(result["id"], 1)
+        self.assertTrue(result["file_removed"])
+        self.assertFalse(image.exists())
+        self.assertTrue(self.source.exists())
+        with closing(sqlite3.connect(self.catalog)) as db:
+            for table in ("screenshots", "screenshot_metadata", "screenshot_tags", "provenance"):
+                self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone(), (0,))
+        with self.assertRaisesRegex(ValueError, "unknown screenshot ID"):
+            delete_screenshot(self.root, 1)
+
+    def test_duplicates_reports_then_removes_newer_captures(self):
+        for name, pixel in (("second.png", b"\xff\x00\x00"), ("third.png", b"\x00\xff\x00")):
+            source = self.root.parent / name
+            source.write_bytes(_png(pixel))
+            self.assertEqual(self.command("import", self.root, source).returncode, 0)
+        for screenshot_id in (1, 3):
+            self.assertEqual(self.command("edit", self.root, screenshot_id,
+                                          "--source-url", "https://example.test/a").returncode, 0)
+        self.assertEqual(self.command("edit", self.root, 2,
+                                      "--source-url", "https://example.test/b").returncode, 0)
+        with closing(sqlite3.connect(self.catalog)) as db:
+            third_path = db.execute("SELECT relative_path FROM screenshots WHERE id = 3").fetchone()[0]
+
+        before = self.catalog.read_bytes()
+        result = self.command("duplicates", self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('"keep": 1', result.stdout)
+        self.assertIn('"remove": [', result.stdout)
+        self.assertIn("1 duplicate(s) across 1 source URL(s); re-run with --apply", result.stdout)
+        self.assertEqual(self.catalog.read_bytes(), before)
+
+        result = self.command("duplicates", self.root, "--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Removed 1 duplicate(s) across 1 source URL(s).", result.stdout)
+        with closing(sqlite3.connect(self.catalog)) as db:
+            self.assertEqual(db.execute("SELECT id FROM screenshots ORDER BY id").fetchall(),
+                             [(1,), (2,)])
+        self.assertFalse((self.root / third_path).exists())
+        self.assertEqual(self.command("duplicates", self.root).stdout.strip(),
+                         "No duplicate source URLs found.")
+
+    def test_duplicate_groups_count_each_screenshot_once(self):
+        for name, pixel in (("second.png", b"\xff\x00\x00"), ("third.png", b"\x00\xff\x00")):
+            source = self.root.parent / name
+            source.write_bytes(_png(pixel))
+            self.assertEqual(self.command("import", self.root, source).returncode, 0)
+        # One screenshot can carry more than one provenance row for the same page.
+        with closing(sqlite3.connect(self.catalog)) as db, db:
+            db.executemany("INSERT INTO provenance (screenshot_id, source_url) VALUES (?, ?)",
+                           [(1, "https://example.test/a"), (1, "  https://example.test/a  "),
+                            (2, "https://example.test/a")])
+        self.assertEqual(find_duplicate_groups(self.root),
+                         [{"source_url": "https://example.test/a", "keep": 1, "remove": [2]}])
 
     def test_tag_command_replaces_clears_and_remains_compatible_with_edit(self):
         self.assertEqual(self.command("edit", self.root, 1, "--notes", "keep", "--tag", "old").returncode, 0)

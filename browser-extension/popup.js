@@ -3,7 +3,7 @@
 const DEFAULT_BRIDGE = "http://127.0.0.1:8766";
 const MAX_FULL_PAGE_SIDE = 16000;
 const MAX_TAGS = 20;
-const MAX_COLLECTION_URLS = 25;
+const CHUNK_SIZE = 3;
 const COLLECTION_SETTLE_MS = 750;
 const LOAD_TIMEOUT_MS = 30000;
 
@@ -12,6 +12,7 @@ const openTabs = new Set();
 let tab = null;
 let token = null;
 let collecting = false;
+let pendingQueue = null;
 
 function bridgeUrl() {
   return (elements.bridge.value.trim() || DEFAULT_BRIDGE).replace(/\/+$/, "");
@@ -26,11 +27,26 @@ function describe(error) {
   return error && error.message ? error.message : String(error);
 }
 
+function setProgress(done, total) {
+  const wrap = elements["bar-wrap"];
+  if (!wrap || !elements.bar || !elements["bar-label"]) {
+    return;
+  }
+  if (total > 0) {
+    wrap.hidden = false;
+  }
+  elements.bar.max = Math.max(total, 1);
+  elements.bar.value = Math.min(done, total);
+  elements["bar-label"].textContent = `${done} / ${total} processed`;
+}
+
 function setBusy(busy) {
   elements.connect.disabled = busy;
   elements.viewport.disabled = busy || !token;
   elements.full.disabled = busy || !token;
   elements.collect.disabled = busy || !token;
+  elements["batch-run"].disabled = busy || !token || !pendingQueue;
+  elements["batch-refresh"].disabled = busy || !token;
   elements.stop.disabled = true;
 }
 
@@ -150,11 +166,27 @@ function waitForLoad(tabId) {
   });
 }
 
-async function readPageIdentity(target, fallbackUrl) {
-  const page = { url: fallbackUrl, title: "" };
+const PAGE_METADATA_EXPRESSION = `(() => {
+  const meta = (selector) => {
+    const node = document.querySelector(selector);
+    return node && typeof node.content === "string" ? node.content.trim() : "";
+  };
+  return JSON.stringify({
+    url: location.href,
+    title: (document.title || "").trim(),
+    site_name: meta('meta[property="og:site_name"]') || meta('meta[name="application-name"]'),
+    description: meta('meta[name="description"]') || meta('meta[property="og:description"]'),
+    keywords: meta('meta[name="keywords"]'),
+    generator: meta('meta[name="generator"]'),
+    og_type: meta('meta[property="og:type"]'),
+  });
+})()`;
+
+async function readPageMetadata(target, fallbackUrl) {
+  const page = { url: fallbackUrl, title: "", metadata: {} };
   try {
     const evaluated = await chrome.debugger.sendCommand(target, "Runtime.evaluate", {
-      expression: "JSON.stringify({ url: location.href, title: document.title || '' })",
+      expression: PAGE_METADATA_EXPRESSION,
       returnByValue: true,
     });
     const value = evaluated && evaluated.result ? evaluated.result.value : null;
@@ -165,6 +197,11 @@ async function readPageIdentity(target, fallbackUrl) {
       }
       if (parsed && typeof parsed.title === "string") {
         page.title = parsed.title;
+      }
+      for (const key of ["site_name", "description", "keywords", "generator", "og_type"]) {
+        if (parsed && typeof parsed[key] === "string" && parsed[key].trim()) {
+          page.metadata[key] = parsed[key].trim();
+        }
       }
     }
   } catch (error) {
@@ -197,7 +234,7 @@ async function collectPage(url, full) {
       throw error;
     }
     await new Promise((resolve) => setTimeout(resolve, COLLECTION_SETTLE_MS));
-    const page = await readPageIdentity(target, url);
+    const page = await readPageMetadata(target, url);
     const image = await screenshotFromTarget(target, full);
     return { ...image, page };
   } finally {
@@ -220,7 +257,7 @@ function splitTags(value) {
   return tags.slice(0, MAX_TAGS);
 }
 
-async function postCapture(image, page, retried) {
+async function postCapture(image, page, tags, notes, retried) {
   const dimensions = pngDimensions(image.base64);
   const response = await fetch(`${bridgeUrl()}/capture`, {
     method: "POST",
@@ -236,14 +273,15 @@ async function postCapture(image, page, retried) {
       full_page: image.fullPage,
       viewport_width: dimensions.width,
       viewport_height: dimensions.height,
-      tags: splitTags(elements.tags.value),
-      notes: elements.notes.value.trim() || null,
+      tags,
+      notes,
+      metadata: page.metadata || {},
     }),
   });
   if (response.status === 401 && !retried) {
     // The bridge was restarted and issued a new run token; pair once and retry.
     await connect();
-    return postCapture(image, page, true);
+    return postCapture(image, page, tags, notes, true);
   }
   const result = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -257,7 +295,14 @@ async function capture(kind) {
   try {
     setStatus("Capturing the current tab…");
     const image = kind === "full" ? await fullPageImage() : await viewportImage();
-    const result = await postCapture(image, { url: tab.url || "", title: tab.title || "" }, false);
+    const result = await postCapture(
+      image,
+      { url: tab.url || "", title: tab.title || "",
+        metadata: tab.title ? { title: tab.title } : {} },
+      splitTags(elements.tags.value),
+      elements.notes.value.trim() || null,
+      false,
+    );
     if (result.status === "imported") {
       setStatus(`Saved as screenshot #${result.id}.`, "ok");
     } else {
@@ -293,9 +338,6 @@ function parseUrls(text) {
   if (!urls.length) {
     throw new Error("Enter at least one http:// or https:// URL.");
   }
-  if (urls.length > MAX_COLLECTION_URLS) {
-    throw new Error(`Collect at most ${MAX_COLLECTION_URLS} URLs at once.`);
-  }
   return urls;
 }
 
@@ -309,6 +351,93 @@ function appendProgress(message, kind) {
   elements.progress.scrollTop = elements.progress.scrollHeight;
 }
 
+async function runUrls(urls, full, tags, notes, onProcessed) {
+  collecting = true;
+  setBusy(true);
+  elements.stop.disabled = false;
+  elements.progress.textContent = "";
+  setProgress(0, urls.length);
+  appendProgress(
+    `Collecting ${urls.length} URL(s) as ${full ? "full pages" : "viewports"}, ` +
+    `${CHUNK_SIZE} tab(s) at a time…`, "muted");
+  let processed = 0;
+  let saved = 0;
+  let duplicates = 0;
+  let failed = 0;
+
+  async function collectOne(url, index) {
+    try {
+      const image = await collectPage(url, full);
+      const result = await postCapture(image, image.page, tags, notes, false);
+      if (result.status === "imported") {
+        saved += 1;
+        appendProgress(`${index + 1}/${urls.length} saved as #${result.id}`, "ok");
+      } else {
+        duplicates += 1;
+        appendProgress(
+          `${index + 1}/${urls.length} already in the library as #${result.id}`, "muted");
+      }
+    } catch (error) {
+      failed += 1;
+      appendProgress(`${index + 1}/${urls.length} ${url} — ${describe(error)}`, "error");
+    } finally {
+      processed += 1;
+      setProgress(processed, urls.length);
+      if (onProcessed) {
+        await onProcessed(url);
+      }
+    }
+  }
+
+  // Work through the list in small chunks so a long list never opens more than
+  // CHUNK_SIZE background tabs at once, however many URLs it holds.
+  for (let start = 0; start < urls.length; start += CHUNK_SIZE) {
+    if (!collecting) {
+      break;
+    }
+    const chunk = [];
+    for (let offset = 0; offset < CHUNK_SIZE; offset += 1) {
+      const index = start + offset;
+      if (index >= urls.length || !collecting) {
+        break;
+      }
+      chunk.push({ url: urls[index], index });
+    }
+    await Promise.all(chunk.map(({ url, index }) => collectOne(url, index)));
+  }
+
+  const stopped = !collecting && processed < urls.length;
+  collecting = false;
+  elements.stop.disabled = true;
+  setBusy(false);
+  const summary = stopped
+    ? `Stopped after ${processed} of ${urls.length} URL(s): ${saved} saved, ${duplicates} duplicate, ${failed} failed.`
+    : `Collected ${processed} URL(s): ${saved} saved, ${duplicates} duplicate, ${failed} failed.`;
+  setStatus(summary, failed ? "error" : stopped ? "muted" : "ok");
+  return processed;
+}
+
+async function postQueue(urls, full, tags, notes, retried) {
+  const response = await fetch(`${bridgeUrl()}/capture/queue`, {
+    method: "POST",
+    cache: "no-store",
+    headers: {
+      "Content-Type": "application/json",
+      "X-ScreenAtlas-Token": token,
+    },
+    body: JSON.stringify({ urls, full_page: full, tags, notes }),
+  });
+  if (response.status === 401 && !retried) {
+    await connect();
+    return postQueue(urls, full, tags, notes, true);
+  }
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(result.detail || `The local bridge answered HTTP ${response.status}.`);
+  }
+  return result;
+}
+
 async function collectUrls() {
   let urls;
   try {
@@ -318,48 +447,140 @@ async function collectUrls() {
     return;
   }
   const full = elements.mode.value === "full";
-  collecting = true;
   setBusy(true);
-  elements.stop.disabled = false;
-  elements.progress.textContent = "";
-  appendProgress(`Collecting ${urls.length} URL(s) as ${full ? "full pages" : "viewports"}…`, "muted");
-  let processed = 0;
-  let saved = 0;
-  let duplicates = 0;
-  let failed = 0;
-  for (const [index, url] of urls.entries()) {
-    if (!collecting) {
-      break;
-    }
-    processed += 1;
-    appendProgress(`${index + 1}/${urls.length} ${url}`);
-    try {
-      const image = await collectPage(url, full);
-      const result = await postCapture(image, image.page, false);
-      if (result.status === "imported") {
-        saved += 1;
-        appendProgress(`saved as #${result.id}`, "ok");
-      } else {
-        duplicates += 1;
-        appendProgress(`already in the library as #${result.id}`, "muted");
-      }
-    } catch (error) {
-      failed += 1;
-      appendProgress(describe(error), "error");
-    }
+  try {
+    // Store the list on the bridge so a closed popup can resume it later.
+    await postQueue(urls, full, splitTags(elements.tags.value),
+      elements.notes.value.trim() || null);
+  } catch (error) {
+    setStatus(describe(error), "error");
+    setBusy(false);
+    return;
   }
-  const stopped = !collecting && processed < urls.length;
-  collecting = false;
   setBusy(false);
-  const summary = stopped
-    ? `Stopped after ${processed} of ${urls.length} URL(s): ${saved} saved, ${duplicates} duplicate, ${failed} failed.`
-    : `Collected ${processed} URL(s): ${saved} saved, ${duplicates} duplicate, ${failed} failed.`;
-  setStatus(summary, failed ? "error" : stopped ? "muted" : "ok");
+  await refreshQueue();
+  await runQueuedBatch();
+}
+
+async function fetchQueue(retried) {
+  const response = await fetch(`${bridgeUrl()}/capture/queue`, {
+    cache: "no-store",
+    headers: { "X-ScreenAtlas-Token": token },
+  });
+  if (response.status === 401 && !retried) {
+    await connect();
+    return fetchQueue(true);
+  }
+  if (!response.ok) {
+    throw new Error(`The local bridge answered HTTP ${response.status}.`);
+  }
+  const payload = await response.json();
+  return payload.queue || null;
+}
+
+function pendingUrls(queue) {
+  if (!queue || !Array.isArray(queue.urls)) {
+    return [];
+  }
+  const done = new Set(Array.isArray(queue.done) ? queue.done : []);
+  return queue.urls.filter((url) => !done.has(url));
+}
+
+async function ackQueued(url, retried) {
+  // Tell the bridge this URL is finished so a reopened popup resumes after it.
+  try {
+    const response = await fetch(`${bridgeUrl()}/capture/queue/ack`, {
+      method: "POST",
+      cache: "no-store",
+      headers: {
+        "Content-Type": "application/json",
+        "X-ScreenAtlas-Token": token,
+      },
+      body: JSON.stringify({ url }),
+    });
+    if (response.status === 401 && !retried) {
+      await connect();
+      return ackQueued(url, true);
+    }
+  } catch (error) {
+    // A missed ack only repeats one URL; the bridge keeps the rest of the progress.
+  }
+}
+
+function renderQueue(queue) {
+  pendingQueue = queue;
+  const left = pendingUrls(queue);
+  if (!left.length) {
+    elements["batch-info"].textContent = queue && queue.urls.length
+      ? `All ${queue.urls.length} queued URL(s) are already processed.`
+      : "No URLs queued by the desktop app.";
+    elements["batch-run"].textContent = "Capture queue";
+    elements["batch-run"].disabled = true;
+    return;
+  }
+  const done = queue.urls.length - left.length;
+  const kind = queue.full_page ? "full pages" : "viewports";
+  elements["batch-info"].textContent = done
+    ? `${left.length} of ${queue.urls.length} URL(s) left as ${kind}; ${done} already done.`
+    : `${left.length} URL(s) queued by the ScreenAtlas app as ${kind}.`;
+  elements["batch-run"].textContent = done
+    ? `Resume (${left.length} left)`
+    : `Capture queue (${left.length})`;
+  elements["batch-run"].disabled = !token;
+}
+
+async function refreshQueue() {
+  try {
+    const queue = await fetchQueue(false);
+    renderQueue(queue);
+    return { ok: true, queue };
+  } catch (error) {
+    renderQueue(null);
+    return { ok: false, queue: null };
+  }
+}
+
+async function clearQueue(retried) {
+  try {
+    const response = await fetch(`${bridgeUrl()}/capture/queue`, {
+      method: "DELETE",
+      cache: "no-store",
+      headers: { "X-ScreenAtlas-Token": token },
+    });
+    if (response.status === 401 && !retried) {
+      await connect();
+      return clearQueue(true);
+    }
+  } catch (error) {
+    // A stopped bridge drops its queue with the process.
+  }
+}
+
+async function runQueuedBatch() {
+  const queue = pendingQueue;
+  const todo = pendingUrls(queue);
+  if (!todo.length) {
+    return;
+  }
+  pendingQueue = null;
+  elements["batch-run"].disabled = true;
+  setStatus(`Capturing ${todo.length} queued URL(s)…`);
+  const tags = Array.isArray(queue.tags) ? queue.tags : [];
+  const notes = typeof queue.notes === "string" ? queue.notes : null;
+  try {
+    const processed = await runUrls(todo, Boolean(queue.full_page), tags, notes, ackQueued);
+    if (processed >= todo.length) {
+      await clearQueue();
+    }
+  } finally {
+    await refreshQueue();
+  }
 }
 
 async function init() {
   for (const id of ["bridge", "tags", "notes", "viewport", "full", "connect", "status", "page",
-                    "urls", "mode", "collect", "stop", "progress"]) {
+                    "urls", "mode", "collect", "stop", "progress", "bar-wrap", "bar",
+                    "bar-label", "batch", "batch-info", "batch-run", "batch-refresh"]) {
     elements[id] = document.getElementById(id);
   }
   elements.connect.addEventListener("click", async () => {
@@ -377,15 +598,22 @@ async function init() {
   elements.viewport.addEventListener("click", () => capture("viewport"));
   elements.full.addEventListener("click", () => capture("full"));
   elements.collect.addEventListener("click", collectUrls);
+  elements["batch-run"].addEventListener("click", runQueuedBatch);
+  elements["batch-refresh"].addEventListener("click", async () => {
+    const { ok } = await refreshQueue();
+    setStatus(ok ? "Queue refreshed." : "Could not read the queue; check the bridge.",
+      ok ? "muted" : "error");
+  });
   elements.stop.addEventListener("click", () => {
     collecting = false;
     elements.stop.disabled = true;
-    setStatus("Stopping after the current page…", "muted");
+    setStatus("Finishing the pages already open…", "muted");
   });
   setBusy(true);
   try {
     await loadTab();
     await connect();
+    await refreshQueue();
     setStatus("Ready. Each capture needs one click.", "ok");
   } catch (error) {
     setStatus(`${describe(error)} Start \`python -m screenatlas capture\` if it is not running.`, "error");

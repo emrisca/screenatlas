@@ -246,7 +246,10 @@ class BoundCatalogTests(unittest.TestCase):
             library.init_catalog(root)
             bound = BoundCatalog(root)
             real_lstat = Path.lstat
-            for target in (root, root / "catalog.sqlite3"):
+            # The server canonicalizes system links above the selected root, so the
+            # bound paths are the ones it inspected; a reparse point at either must
+            # still be rejected before any read.
+            for target in (bound.root, bound.root / "catalog.sqlite3"):
                 def fake_lstat(path, *args, **kwargs):
                     if path == target:
                         mode = stat.S_IFDIR if path == root else stat.S_IFREG

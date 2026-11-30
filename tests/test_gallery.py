@@ -1,5 +1,6 @@
 from contextlib import closing
 import http.client
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -63,6 +64,78 @@ class GalleryTests(unittest.TestCase):
         data = response.read()
         connection.close()
         return response, data
+
+    def test_api_duplicates_and_delete_remove_rows_and_managed_images(self):
+        second_digest = "b" * 64
+        (self.root / "screens" / f"{second_digest}.png").write_bytes(PNG_BYTES)
+        with closing(sqlite3.connect(self.catalog)) as db, db:
+            db.executemany("INSERT INTO provenance (screenshot_id, source_url) VALUES (?, ?)",
+                           [(1, "https://example.test/a"), (2, "https://example.test/a")])
+
+        response, data = self.request("GET", "/api/duplicates")
+        self.assertEqual(response.status, 200)
+        report = json.loads(data)
+        self.assertEqual(report["duplicates"], 1)
+        self.assertEqual(report["groups"],
+                         [{"source_url": "https://example.test/a", "keep": 1, "remove": [2]}])
+
+        response, data = self.request("POST", "/api/duplicates", body="{}",
+                                      headers={"Content-Type": "application/json"})
+        self.assertEqual(response.status, 200, data)
+        self.assertEqual(json.loads(data)["removed"], [2])
+        self.assertFalse((self.root / "screens" / f"{second_digest}.png").exists())
+        self.assertTrue((self.root / "screens" / f"{self.digest}.png").exists())
+
+        response, data = self.request("DELETE", "/api/screens/1")
+        self.assertEqual(response.status, 200, data)
+        self.assertTrue(json.loads(data)["file_removed"])
+        self.assertFalse((self.root / "screens" / f"{self.digest}.png").exists())
+        with closing(sqlite3.connect(self.catalog)) as db:
+            for table in ("screenshots", "screenshot_metadata", "screenshot_tags", "provenance"):
+                self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone(), (0,))
+        response, _ = self.request("DELETE", "/api/screens/1")
+        self.assertEqual(response.status, 404)
+
+    def test_api_delete_clears_all_dependents_and_keeps_other_captures(self):
+        second_digest = "b" * 64
+        (self.root / "screens" / f"{second_digest}.png").write_bytes(PNG_BYTES)
+        with closing(sqlite3.connect(self.catalog)) as db, db:
+            db.executemany("INSERT INTO provenance (screenshot_id, source_url, notes) VALUES (?, ?, ?)",
+                           [(1, "https://example.test/a", "first"),
+                            (1, "https://example.test/a?copy", "second"),
+                            (2, "https://example.test/b", "other")])
+
+        response, data = self.request("DELETE", "/api/screens/1")
+        self.assertEqual(response.status, 200, data)
+        body = json.loads(data)
+        self.assertEqual(body["id"], 1)
+        self.assertTrue(body["file_removed"])
+        self.assertFalse((self.root / "screens" / f"{self.digest}.png").exists())
+        self.assertTrue((self.root / "screens" / f"{second_digest}.png").exists())
+        with closing(sqlite3.connect(self.catalog)) as db:
+            self.assertEqual(db.execute("SELECT id FROM screenshots ORDER BY id").fetchall(), [(2,)])
+            for table in ("screenshot_metadata", "screenshot_tags", "provenance"):
+                self.assertEqual(db.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE screenshot_id = 1").fetchone(), (0,))
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM screenshot_metadata WHERE screenshot_id = 2").fetchone(), (1,))
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM screenshot_tags WHERE screenshot_id = 2").fetchone(), (1,))
+            self.assertEqual(db.execute(
+                "SELECT source_url FROM provenance WHERE screenshot_id = 2").fetchone(),
+                ("https://example.test/b",))
+
+        response, data = self.request("DELETE", "/api/screens/1")
+        self.assertEqual(response.status, 404)
+        self.assertIn(b"unknown screenshot ID", data)
+
+        # A row whose managed image is already gone still leaves the catalog clean.
+        with closing(sqlite3.connect(self.catalog)) as db, db:
+            db.execute("INSERT INTO screenshots VALUES (3, ?, ?)",
+                       ("screens/" + "c" * 64 + ".png", "c" * 64))
+        response, data = self.request("DELETE", "/api/screens/3")
+        self.assertEqual(response.status, 200, data)
+        self.assertFalse(json.loads(data)["file_removed"])
 
     def test_gallery_lists_and_searches_metadata_with_escaped_output(self):
         response, data = self.request("GET", "/")

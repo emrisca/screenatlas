@@ -28,16 +28,36 @@ only when you open the popup and click a capture button.
 - **Capture full page** measures the page, captures it in one image with
   Chrome's debugging protocol, and briefly shows a browser banner while it
   runs.
-- **Collect from URLs** takes a list of `http://` or `https://` addresses (up
-  to 25, one per line), opens each in a new background tab, waits for it to
-  load, captures the viewport or full page, sends it to the bridge, and closes
-  the tab. It never navigates or closes tabs that you already had open, and it
+- **Collect from URLs** takes a list of `http://` or `https://` addresses (one
+  per line, any number). It captures three at a time: each gets a new
+  background tab, which is loaded, captured as the viewport or full page, sent
+  to the bridge, and closed before the next page in that batch starts, so a
+  long list never opens more than three tabs. A progress bar shows how many
+  pages have been processed. It never navigates or closes tabs that you already had open, and it
   does not use your browser session's existing tabs. Tags and notes above apply
-  to every collected capture. Use **Stop** to end after the current page. Keep
-  the popup open while a collection runs; if it closes, it asks the browser to
-  close any tabs the collection opened.
+  to every collected capture. Use **Stop** to end after the current page. The
+  local bridge stores progress for queued desktop batches and for URL lists
+  started here, so if the popup closes mid-run, reopen it and click **Resume
+  (N left)** to continue after the URLs already processed. Closing the popup
+  asks the browser to close any tabs the collection opened.
+- **From the desktop app** appears when the ScreenAtlas desktop app queues URLs
+  through its capture bridge. Click **Capture queue** to run the same
+  background-tab capture for those URLs; the run uses the app's capture mode,
+  tags, and notes. Each finished URL is acknowledged to the bridge, so a
+  reopened popup offers **Resume (N left)** instead of starting over, and the
+  queue is cleared only once every URL is done. **Refresh** reloads the queue
+  if the popup was already open when the app sent it. Sending a list from
+  **Collect from URLs** replaces the previous queued batch. Saved progress
+  belongs to the running bridge process, so restarting the bridge starts the
+  batch over. If the desktop app shows a bridge port other than 8766 (it does
+  when the default port is already taken), enter that port in the **Capture
+  bridge** field above.
 - Tags and notes apply to new captures only. A byte-identical capture is
   reported as already in the library and changes nothing.
+- Each capture also sends the page metadata the browser exposes (site name,
+  title, description, keywords, generator). The bridge uses it only where a
+  library field is blank, so app, screen, platform, notes, and tags can fill
+  themselves in without overwriting anything you typed.
 - If the bridge restarted, the popup fetches the new run token once and retries
   on a `401`; you can also press **Reconnect**.
 - Use the **Capture bridge** field for a non-default host or port. It is not

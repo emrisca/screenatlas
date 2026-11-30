@@ -89,6 +89,11 @@ button.active-toggle {
   border-color: #22c55e;
 }
 
+button.danger {
+  background: #b91c1c;
+  border-color: #ef4444;
+}
+
 .banner {
   padding: 0.55rem 1.25rem;
   font-size: 0.875rem;
@@ -104,6 +109,129 @@ button.active-toggle {
   background: #0c4a6e;
   color: #bae6fd;
   border-bottom: 1px solid #0284c7;
+}
+
+.banner.working {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  background: #1e293b;
+  color: #cbd5f5;
+  border-bottom: 1px solid #334155;
+}
+
+.spinner {
+  flex: none;
+  width: 0.75rem;
+  height: 0.75rem;
+  border: 2px solid #64748b;
+  border-top-color: #e2e8f0;
+  border-radius: 50%;
+  animation: spin 0.9s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinner {
+    animation: none;
+  }
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem;
+  background: rgba(8, 10, 16, 0.72);
+}
+
+.modal {
+  display: flex;
+  flex-direction: column;
+  width: min(720px, 100%);
+  max-height: min(80vh, 720px);
+  border: 1px solid #2b3040;
+  border-radius: 0.75rem;
+  background: #161923;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+}
+
+.modal-head {
+  padding: 1rem 1.25rem 0.5rem;
+  border-bottom: 1px solid #2b3040;
+}
+
+.modal-head h2 {
+  margin: 0 0 0.35rem;
+  font-size: 1.05rem;
+}
+
+.modal-head p {
+  margin: 0 0 0.5rem;
+}
+
+.dup-list {
+  flex: 1;
+  margin: 0;
+  padding: 0.5rem 1.25rem;
+  list-style: none;
+  overflow-y: auto;
+}
+
+.dup-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem 0.75rem;
+  padding: 0.45rem 0;
+  border-bottom: 1px solid #232838;
+}
+
+.dup-group:last-child {
+  border-bottom: none;
+}
+
+.dup-url {
+  flex: 1;
+  min-width: 200px;
+  font-size: 0.82rem;
+  color: #cbd5f5;
+  word-break: break-all;
+}
+
+.dup-ids {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  font-size: 0.75rem;
+}
+
+.pill.keep {
+  background: #052e16;
+  color: #86efac;
+  border-color: #166534;
+}
+
+.pill.remove {
+  background: #450a0a;
+  color: #fca5a5;
+  border-color: #7f1d1d;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  padding: 0.85rem 1.25rem;
+  border-top: 1px solid #2b3040;
 }
 
 .empty-state {
@@ -136,6 +264,52 @@ button.active-toggle {
   flex-wrap: wrap;
   gap: 0.5rem;
   align-items: center;
+}
+
+.capture-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid #2b3040;
+  border-radius: 0.6rem;
+  background: #161923;
+}
+
+.capture-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.bridge-state {
+  font-size: 0.8rem;
+  color: #9aa3b2;
+}
+
+.bridge-state.on {
+  color: #86efac;
+}
+
+.capture-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.capture-form textarea {
+  width: 100%;
+  min-height: 74px;
+  resize: vertical;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8rem;
+}
+
+.fine {
+  margin: 0;
+  font-size: 0.78rem;
+  color: #9aa3b2;
 }
 
 input,
@@ -270,6 +444,11 @@ textarea {
 .detail-header h3 {
   margin: 0;
   font-size: 1rem;
+}
+
+.detail-actions {
+  display: flex;
+  gap: 0.4rem;
 }
 
 .small-meta {

@@ -20,6 +20,7 @@ from pathlib import Path
 import secrets
 import sqlite3
 import struct
+import threading
 from urllib.parse import urlsplit
 
 from .importer import PNG_SIGNATURE, _import_png_data, _open_writable_catalog, _read_png
@@ -37,7 +38,20 @@ MAX_TITLE_LENGTH = 512
 MAX_NOTES_LENGTH = 4000
 MAX_TAGS = 20
 MAX_TAG_LENGTH = 64
+MAX_AUTO_TAGS = 7
+METADATA_LIMITS = {
+    "title": 300,
+    "site_name": 200,
+    "description": 1000,
+    "keywords": 500,
+    "generator": 200,
+    "og_type": 100,
+}
 CAPTURE_SCHEMES = frozenset({"http", "https", "file"})
+QUEUE_SCHEMES = frozenset({"http", "https"})
+EXTENSION_ORIGIN_SCHEMES = frozenset(
+    {"chrome-extension", "moz-extension", "safari-web-extension", "ms-browser-extension"}
+)
 
 
 class CaptureError(ValueError):
@@ -92,6 +106,106 @@ def _clean_tags(value):
     return tags
 
 
+def _clean_urls(value):
+    if not isinstance(value, list):
+        raise CaptureError(400, "urls must be an array of strings")
+    if not value:
+        raise CaptureError(400, "urls must contain at least one URL")
+    # No fixed URL count: the request body limit bounds the batch instead, and
+    # the extension captures a few tabs at a time so long lists stay cheap.
+    urls = []
+    for item in value:
+        url = _clean_text(item, "url", MAX_URL_LENGTH, required=True)
+        try:
+            scheme = urlsplit(url).scheme.lower()
+        except ValueError:
+            raise CaptureError(400, "urls must contain valid URLs") from None
+        if scheme not in QUEUE_SCHEMES:
+            raise CaptureError(400, "urls must start with http:// or https://")
+        if url not in urls:
+            urls.append(url)
+    return urls
+
+
+def queue_capture_batch(payload):
+    """Validate a batch of URLs handed to the extension by the desktop app."""
+    if not isinstance(payload, dict):
+        raise CaptureError(400, "queue body must be a JSON object")
+    urls = _clean_urls(payload.get("urls"))
+    full_page = payload.get("full_page", False)
+    if not isinstance(full_page, bool):
+        raise CaptureError(400, "full_page must be true or false")
+    tags = _clean_tags(payload.get("tags"))
+    notes = _clean_text(payload.get("notes"), "notes", MAX_NOTES_LENGTH)
+    return {"urls": urls, "full_page": full_page, "tags": tags, "notes": notes,
+            "queued_at": _timestamp(), "done": []}
+
+
+def _pending_urls(batch):
+    """URLs in a queued batch that the extension has not acknowledged yet."""
+    done = set(batch.get("done") or ())
+    return [url for url in batch["urls"] if url not in done]
+
+
+def _clean_meta_text(value, limit):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise CaptureError(400, "metadata values must be strings")
+    value = "".join(char if ord(char) >= 32 and ord(char) != 127 else " " for char in value)
+    value = " ".join(value.split())[:limit].strip()
+    return value or None
+
+
+def _clean_metadata(value):
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise CaptureError(400, "metadata must be a JSON object")
+    unknown = sorted(set(value) - set(METADATA_LIMITS))
+    if unknown:
+        raise CaptureError(400, f"metadata contains unknown fields: {unknown}")
+    metadata = {}
+    for name, limit in METADATA_LIMITS.items():
+        cleaned = _clean_meta_text(value.get(name), limit)
+        if cleaned:
+            metadata[name] = cleaned
+    return metadata
+
+
+def _automatic_metadata(metadata, url):
+    """Map page metadata into empty catalog fields, or None when none was sent."""
+    if not metadata:
+        return None
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        scheme = parts.scheme.lower()
+    except ValueError:
+        host, scheme = "", ""
+    if host.startswith("www."):
+        host = host[4:]
+    tags = []
+    for keyword in (metadata.get("keywords") or "").split(","):
+        keyword = keyword.strip()[:MAX_TAG_LENGTH]
+        if keyword and keyword.casefold() not in {tag.casefold() for tag in tags}:
+            tags.append(keyword)
+        if len(tags) >= MAX_AUTO_TAGS - 1:
+            break
+    generator = metadata.get("generator")
+    if generator:
+        generator = generator.split(" ", 1)[0][:MAX_TAG_LENGTH]
+        if generator.casefold() not in {tag.casefold() for tag in tags}:
+            tags.append(generator)
+    return {
+        "app": metadata.get("site_name") or (host or None),
+        "screen": metadata.get("title"),
+        "platform": "Web" if scheme in QUEUE_SCHEMES else None,
+        "notes": metadata.get("description"),
+        "tags": tags[:MAX_AUTO_TAGS],
+    }
+
+
 def _decode_image(payload):
     image = payload.get("image")
     if not isinstance(image, str) or not image:
@@ -135,6 +249,7 @@ def store_capture(root, payload):
     title = _clean_text(payload.get("title"), "title", MAX_TITLE_LENGTH)
     notes = _clean_text(payload.get("notes"), "notes", MAX_NOTES_LENGTH)
     tags = _clean_tags(payload.get("tags"))
+    metadata = _clean_metadata(payload.get("metadata"))
     full_page = payload.get("full_page", False)
     if not isinstance(full_page, bool):
         raise CaptureError(400, "full_page must be true or false")
@@ -169,12 +284,30 @@ def store_capture(root, payload):
         summary = _provenance_note(title, width, height, full_page)
         db.execute("INSERT INTO provenance (screenshot_id, source_url, captured_at, notes) "
                    "VALUES (?, ?, ?, ?)", (screenshot_id, url, captured_at, summary))
-        if notes is not None:
+        auto = _automatic_metadata(metadata, url)
+        effective_notes = notes if notes is not None else (auto["notes"] if auto else None)
+        effective_tags = list(tags)
+        if auto:
+            for tag in auto["tags"]:
+                if tag.casefold() not in {existing.casefold() for existing in effective_tags}:
+                    effective_tags.append(tag)
+        effective_tags = effective_tags[:MAX_TAGS]
+        if effective_notes is not None or (auto and (auto["app"] or auto["screen"] or auto["platform"])):
             db.execute("INSERT OR IGNORE INTO screenshot_metadata (screenshot_id) VALUES (?)",
                        (screenshot_id,))
-            db.execute("UPDATE screenshot_metadata SET notes = ? WHERE screenshot_id = ?",
-                       (notes, screenshot_id))
-        for tag in tags:
+            if auto and auto["app"]:
+                db.execute("INSERT OR IGNORE INTO apps (name) VALUES (?)", (auto["app"],))
+                app_id = db.execute("SELECT id FROM apps WHERE name = ?", (auto["app"],)).fetchone()[0]
+                db.execute("UPDATE screenshot_metadata SET app_id = ? WHERE screenshot_id = ?",
+                           (app_id, screenshot_id))
+            for field in ("platform", "screen"):
+                if auto and auto[field]:
+                    db.execute(f"UPDATE screenshot_metadata SET {field} = ? WHERE screenshot_id = ?",
+                               (auto[field], screenshot_id))
+            if effective_notes is not None:
+                db.execute("UPDATE screenshot_metadata SET notes = ? WHERE screenshot_id = ?",
+                           (effective_notes, screenshot_id))
+        for tag in effective_tags:
             db.execute("INSERT OR IGNORE INTO tags (name) VALUES (?)", (tag,))
             tag_id = db.execute("SELECT id FROM tags WHERE name = ?", (tag,)).fetchone()[0]
             db.execute("INSERT INTO screenshot_tags (screenshot_id, tag_id) VALUES (?, ?)",
@@ -198,16 +331,74 @@ class CaptureHandler(BaseHTTPRequestHandler):
                                     "max_image_bytes": MAX_IMAGE_BYTES})
         if path == "/capture/health":
             return self._json(200, {"status": "ok", "library": str(self.server.root)})
+        if path in ("/capture/status", "/capture/queue"):
+            if not self._authorized():
+                return self._error(401, "capture token missing or invalid; start the bridge again "
+                                        "and reopen the extension popup")
+            with self.server.queue_lock:
+                batch = self.server.queue
+            if path == "/capture/queue":
+                return self._json(200, {"queue": batch})
+            with self.server.stats_lock:
+                stats = dict(self.server.stats)
+            return self._json(200, {"status": "ok", "library": str(self.server.root),
+                                    "queued": len(_pending_urls(batch)) if batch else 0,
+                                    "completed": len(batch["done"]) if batch else 0, **stats})
         return self._error(404, "not found")
+
+    def do_OPTIONS(self):
+        if not self._host_allowed():
+            return self._error(403, "the Host header is not loopback")
+        origin = self._origin()
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Vary", "Origin")
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-ScreenAtlas-Token")
+            self.send_header("Access-Control-Max-Age", "600")
+            if self.headers.get("Access-Control-Request-Private-Network", "").lower() == "true":
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+        self.end_headers()
 
     def do_POST(self):
         if not self._host_allowed():
             return self._error(403, "the Host header is not loopback")
-        if urlsplit(self.path).path != "/capture":
+        path = urlsplit(self.path).path
+        if path not in ("/capture", "/capture/queue", "/capture/queue/ack"):
             return self._error(404, "not found")
         if not self._authorized():
             return self._error(401, "capture token missing or invalid; start the bridge again "
                                     "and reopen the extension popup")
+        if path == "/capture/queue":
+            try:
+                batch = queue_capture_batch(self._read_json())
+            except CaptureError as exc:
+                return self._error(exc.status, str(exc))
+            with self.server.queue_lock:
+                self.server.queue = batch
+            return self._json(200, {"queued": len(batch["urls"]), "queue": batch})
+        if path == "/capture/queue/ack":
+            try:
+                url = _clean_text(self._read_json().get("url"), "url", MAX_URL_LENGTH,
+                                  required=True)
+            except CaptureError as exc:
+                return self._error(exc.status, str(exc))
+            with self.server.queue_lock:
+                batch = self.server.queue
+                if batch is None:
+                    return self._error(409, "there is no queued batch to mark as done")
+                if url not in batch["urls"]:
+                    return self._error(400, "url is not part of the queued batch")
+                done = batch.setdefault("done", [])
+                if url not in done:
+                    done.append(url)
+                remaining = len(_pending_urls(batch))
+                completed = len(done)
+            return self._json(200, {"queued": remaining, "completed": completed,
+                                    "queue": batch})
         try:
             payload = self._read_json()
             result = store_capture(self.server.root, payload)
@@ -215,7 +406,23 @@ class CaptureHandler(BaseHTTPRequestHandler):
             return self._error(exc.status, str(exc))
         except (OSError, sqlite3.Error) as exc:
             return self._error(500, f"the local library could not be updated: {exc}")
+        with self.server.stats_lock:
+            self.server.stats["captures"] += 1
+            self.server.stats["last_capture_at"] = _timestamp()
+            self.server.stats["last_url"] = payload.get("url")
         return self._json(200, result)
+
+    def do_DELETE(self):
+        if not self._host_allowed():
+            return self._error(403, "the Host header is not loopback")
+        if urlsplit(self.path).path != "/capture/queue":
+            return self._error(404, "not found")
+        if not self._authorized():
+            return self._error(401, "capture token missing or invalid; start the bridge again "
+                                    "and reopen the extension popup")
+        with self.server.queue_lock:
+            self.server.queue = None
+        return self._json(200, {"queue": None})
 
     def _host_allowed(self):
         return host_allowed(self.headers.get("Host", ""), self.server.server_port)
@@ -223,6 +430,17 @@ class CaptureHandler(BaseHTTPRequestHandler):
     def _authorized(self):
         provided = self.headers.get("X-ScreenAtlas-Token", "")
         return bool(provided) and hmac.compare_digest(provided, self.server.token)
+
+    def _origin(self):
+        """Return a browser-extension origin, or None for anything else."""
+        origin = self.headers.get("Origin")
+        if not origin:
+            return None
+        try:
+            scheme = urlsplit(origin).scheme.lower()
+        except ValueError:
+            return None
+        return origin if scheme in EXTENSION_ORIGIN_SCHEMES else None
 
     def _read_json(self):
         content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
@@ -262,6 +480,10 @@ class CaptureHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", "default-src 'none'")
+        origin = self._origin()
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Vary", "Origin")
         self.end_headers()
         self.wfile.write(body)
 
@@ -276,4 +498,8 @@ def capture_server(root, port=DEFAULT_PORT):
     server.daemon_threads = True
     server.root = root
     server.token = secrets.token_urlsafe(32)
+    server.queue = None
+    server.queue_lock = threading.Lock()
+    server.stats = {"captures": 0, "last_capture_at": None, "last_url": None}
+    server.stats_lock = threading.Lock()
     return server

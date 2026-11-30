@@ -19,7 +19,17 @@ def _public_entry(entry):
 class BoundCatalog:
     """Reject redirection or replacement of the selected root and catalog."""
     def __init__(self, root):
-        self.root = Path(os.path.abspath(root))
+        selected = Path(os.path.abspath(root))
+        try:
+            info = selected.lstat()
+        except FileNotFoundError:
+            raise ValueError(f"library root does not exist: {selected}") from None
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise ValueError(f"library path contains a symlink or reparse point: {selected}")
+        # Resolve links above the selected root once (macOS routes every temporary
+        # path through the /var symlink), then bind the resolved components by
+        # identity. A link at the selected root itself is still refused above.
+        self.root = Path(os.path.realpath(selected))
         self.paths = tuple(reversed((self.root, *self.root.parents))) + (self.root / "catalog.sqlite3",)
         self.identities = self._identities()
         self.read()

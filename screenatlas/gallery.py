@@ -17,7 +17,8 @@ from .browse import filter_screenshots, full_text_search, read_screenshots
 from .importer import import_png_folder
 from .library import require_catalog
 from .loopback import host_allowed
-from .metadata import edit_metadata
+from .metadata import (delete_screenshot, edit_metadata, find_duplicate_groups,
+                       remove_duplicates)
 from .similarity import _managed_image
 
 
@@ -408,6 +409,11 @@ class GalleryHandler(BaseHTTPRequestHandler):
                         ),
                     },
                 })
+            if parts.path == "/api/duplicates":
+                groups = find_duplicate_groups(self.server.root)
+                return self._json(200, {"groups": groups,
+                                        "duplicates": sum(len(group["remove"])
+                                                          for group in groups)})
             match = API_SCREEN_PATH.fullmatch(parts.path)
             if match:
                 return self._api_detail(int(match.group(1)))
@@ -441,6 +447,9 @@ class GalleryHandler(BaseHTTPRequestHandler):
                 if not folder:
                     raise ValueError("enter a folder path to import")
                 return self._api_import(folder)
+            if parts.path == "/api/duplicates":
+                self._read_json()
+                return self._json(200, remove_duplicates(self.server.root, apply=True))
             match = API_SCREEN_PATH.fullmatch(parts.path)
             if match:
                 payload = self._read_json()
@@ -467,6 +476,26 @@ class GalleryHandler(BaseHTTPRequestHandler):
         except OSError as exc:
             msg = f"Cannot update the library: {exc}"
             return self._json_error(500, msg) if is_api else self._error(500, msg)
+
+    def do_DELETE(self):
+        if not self._host_allowed():
+            return self._error(403, "Forbidden: the Host header is not loopback.")
+        parts = urlsplit(self.path)
+        is_api = parts.path.startswith("/api/")
+        if self._cross_site():
+            message = "Forbidden: cross-site form submissions are rejected."
+            return self._json_error(403, message) if is_api else self._error(403, message)
+        try:
+            match = API_SCREEN_PATH.fullmatch(parts.path)
+            if not match:
+                return self._json_error(404, "Not found.") if is_api else self._error(404, "Not found.")
+            return self._json(200, delete_screenshot(self.server.root, int(match.group(1))))
+        except ValueError as exc:
+            status = 404 if "unknown screenshot ID" in str(exc) else 400
+            return self._json_error(status, str(exc)) if is_api else self._error(status, str(exc))
+        except OSError as exc:
+            message = f"Cannot update the library: {exc}"
+            return self._json_error(500, message) if is_api else self._error(500, message)
 
     def _host_allowed(self):
         return host_allowed(self.headers.get("Host", ""), self.server.server_port)

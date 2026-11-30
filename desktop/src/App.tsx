@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, ask } from "@tauri-apps/plugin-dialog";
+import { withPendingRemovals } from "./screenUpdates";
 
 interface Provenance {
   source_url?: string | null;
@@ -52,6 +53,41 @@ interface ImportResponse {
   results: Array<{ status: string; name: string; detail: string }>;
 }
 
+interface BridgeStatus {
+  running: boolean;
+  port?: number;
+  queued: number;
+  captures: number;
+  last_capture_at?: string | null;
+  last_url?: string | null;
+}
+
+interface DuplicateGroup {
+  source_url: string;
+  keep: number;
+  remove: number[];
+}
+
+interface DuplicateReport {
+  groups: DuplicateGroup[];
+  duplicates: number;
+}
+
+const IDLE_BRIDGE: BridgeStatus = { running: false, queued: 0, captures: 0 };
+
+function normalizeUrl(raw: string): string | null {
+  const value = raw.trim();
+  if (!value) return null;
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? value : `https://${value}`;
+  try {
+    const parsed = new URL(withScheme);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
 function ScreenThumb({ id, label, cache, onLoad }: {
   id: number;
   label: string;
@@ -76,6 +112,8 @@ export default function App() {
   const [total, setTotal] = useState(0);
   const [facets, setFacets] = useState<Facets>({ apps: [], flows: [], platforms: [], tags: [] });
   const [imageCache, setImageCache] = useState<Record<number, string>>({});
+  // Dedupe drops rows immediately; keep polled refreshes from flashing them back.
+  const pendingRemovals = useRef<Set<number>>(new Set());
 
   const [q, setQ] = useState("");
   const [fts, setFts] = useState(false);
@@ -99,10 +137,17 @@ export default function App() {
   });
 
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [cleanupMsg, setCleanupMsg] = useState<string | null>(null);
+  const [dedupeReport, setDedupeReport] = useState<DuplicateReport | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [captureUrl, setCaptureUrl] = useState("https://");
+  const [captureUrl, setCaptureUrl] = useState("");
   const [captureWindowOpen, setCaptureWindowOpen] = useState(false);
+  const [batchUrls, setBatchUrls] = useState("");
+  const [batchFull, setBatchFull] = useState(false);
+  const [batchTags, setBatchTags] = useState("");
+  const [batchNotes, setBatchNotes] = useState("");
+  const [bridge, setBridge] = useState<BridgeStatus>(IDLE_BRIDGE);
 
   const loadImage = useCallback(async (id: number) => {
     try {
@@ -126,8 +171,12 @@ export default function App() {
       const data = await invoke<ScreensResponse>("fetch_screens", {
         query: params.toString(),
       });
-      setScreens(data.screens);
-      setTotal(data.total);
+      const visible = withPendingRemovals(
+        { screens: data.screens, total: data.total },
+        pendingRemovals.current
+      );
+      setScreens(visible.screens);
+      setTotal(visible.total);
       setFacets(data.facets);
       setErrorMsg(null);
     } catch (err) {
@@ -155,15 +204,41 @@ export default function App() {
     }
   }, [appState?.gallery_port, refreshScreens]);
 
+  const refreshBridge = useCallback(async () => {
+    if (!appState?.capture_running) {
+      setBridge(IDLE_BRIDGE);
+      return;
+    }
+    try {
+      setBridge(await invoke<BridgeStatus>("capture_bridge_status"));
+    } catch {
+      setBridge(IDLE_BRIDGE);
+    }
+  }, [appState?.capture_running]);
+
   useEffect(() => {
     if (!appState?.gallery_port || !appState?.capture_running) return;
+    refreshBridge();
     const timer = window.setInterval(() => {
       refreshScreens();
+      refreshBridge();
     }, 2500);
     return () => window.clearInterval(timer);
-  }, [appState?.gallery_port, appState?.capture_running, refreshScreens]);
+  }, [appState?.gallery_port, appState?.capture_running, refreshScreens, refreshBridge]);
 
   const selectedScreen = screens.find((s) => s.id === selectedId) ?? null;
+
+  useEffect(() => {
+    if (!dedupeReport) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setDedupeReport(null);
+        setStatusMsg("Duplicate removal cancelled.");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [dedupeReport]);
 
   useEffect(() => {
     if (selectedScreen) {
@@ -240,6 +315,43 @@ export default function App() {
     }
   }
 
+  async function handleSendBatch(e: React.FormEvent) {
+    e.preventDefault();
+    const lines = batchUrls.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    const urls: string[] = [];
+    for (const line of lines) {
+      const normalized = normalizeUrl(line);
+      if (!normalized) {
+        setErrorMsg(`Not an http:// or https:// URL: ${line}`);
+        return;
+      }
+      if (!urls.includes(normalized)) urls.push(normalized);
+    }
+    if (urls.length === 0) {
+      setErrorMsg("Enter at least one URL to send to the extension.");
+      return;
+    }
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const tags = batchTags.split(",").map((tag) => tag.trim()).filter(Boolean);
+      const res = await invoke<{ queued: number }>("queue_capture_urls", {
+        urls,
+        fullPage: batchFull,
+        tags,
+        notes: batchNotes.trim() || null,
+      });
+      setStatusMsg(
+        `Sent ${res.queued} URL(s). Open the ScreenAtlas extension popup and click Capture queue.`
+      );
+      await refreshBridge();
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleImportFolder() {
     const chosen = await open({ directory: true, multiple: false, title: "Select Folder of PNGs to Import" });
     if (!chosen || typeof chosen !== "string") return;
@@ -307,6 +419,104 @@ export default function App() {
     }
   }
 
+  async function handleDeleteScreen() {
+    if (!selectedScreen) return;
+    const approved = await ask(
+      `Delete screenshot #${selectedScreen.id} and its managed image file? This cannot be undone.`,
+      { title: "Delete screenshot", kind: "warning", okLabel: "Delete", cancelLabel: "Cancel" }
+    );
+    if (!approved) return;
+    setErrorMsg(null);
+    const deletedId = selectedScreen.id;
+    const wasVisible = screens.some((screen) => screen.id === deletedId);
+
+    // Drop the row now; the catalog and file cleanup finish in the background.
+    pendingRemovals.current.add(deletedId);
+    setScreens((prev) => prev.filter((screen) => screen.id !== deletedId));
+    setTotal((prev) => Math.max(0, prev - (wasVisible ? 1 : 0)));
+    setSelectedId(null);
+    setCompareIds((prev) => prev.filter((item) => item !== deletedId));
+    setImageCache((prev) => {
+      const next = { ...prev };
+      delete next[deletedId];
+      return next;
+    });
+    setCleanupMsg(`Deleting screenshot #${deletedId} and its image file…`);
+
+    try {
+      const res = await invoke<{ file_removed: boolean }>("delete_screen", { id: deletedId });
+      setStatusMsg(
+        res.file_removed
+          ? `Deleted screenshot #${deletedId} and its image file.`
+          : `Deleted screenshot #${deletedId}; its image file was already gone.`
+      );
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      pendingRemovals.current.delete(deletedId);
+      setCleanupMsg(null);
+      await refreshScreens();
+    }
+  }
+
+  async function handleRemoveDuplicates() {
+    if (!appState?.gallery_port || busy) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const report = await invoke<DuplicateReport>("find_duplicates");
+      if (report.groups.length === 0) {
+        setStatusMsg("No duplicate source URLs found.");
+        return;
+      }
+      // Review each affected source URL in-app before anything is deleted.
+      setDedupeReport(report);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function confirmDuplicateRemoval() {
+    const report = dedupeReport;
+    if (!report) return;
+    setDedupeReport(null);
+    setErrorMsg(null);
+
+    // Apply the visible result right away. Only the removed thumbnails leave the
+    // cache, so the rest of the grid does not reload.
+    const removeIds = new Set(report.groups.flatMap((group) => group.remove));
+    for (const id of removeIds) pendingRemovals.current.add(id);
+    const visibleRemovals = screens.filter((screen) => removeIds.has(screen.id)).length;
+    setScreens((prev) => prev.filter((screen) => !removeIds.has(screen.id)));
+    setTotal((prev) => Math.max(0, prev - visibleRemovals));
+    setImageCache((prev) => {
+      const next = { ...prev };
+      for (const id of removeIds) delete next[id];
+      return next;
+    });
+    if (selectedId !== null && removeIds.has(selectedId)) setSelectedId(null);
+    setCompareIds((prev) => prev.filter((id) => !removeIds.has(id)));
+    setCleanupMsg(`Removing ${report.duplicates} duplicate(s) in the background…`);
+    setStatusMsg(
+      `Removed ${report.duplicates} duplicate(s). Cleaning up catalog rows and image files in the background…`
+    );
+
+    try {
+      const res = await invoke<{ removed: number[] }>("remove_duplicates");
+      setStatusMsg(
+        `Removed ${res.removed?.length ?? report.duplicates} duplicate screenshot(s).`
+      );
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      pendingRemovals.current.clear();
+      setCleanupMsg(null);
+      await refreshScreens();
+    }
+  }
+
   function toggleCompareId(id: number) {
     setCompareIds((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
@@ -336,6 +546,13 @@ export default function App() {
           </button>
           <button
             className="secondary"
+            onClick={handleRemoveDuplicates}
+            disabled={busy || !appState?.gallery_port}
+          >
+            Remove Duplicates
+          </button>
+          <button
+            className="secondary"
             onClick={handleImportFolder}
             disabled={busy || !appState?.gallery_port}
           >
@@ -352,6 +569,12 @@ export default function App() {
       </header>
 
       {errorMsg && <div className="banner error">{errorMsg}</div>}
+      {cleanupMsg && (
+        <div className="banner working" role="status" aria-live="polite">
+          <span className="spinner" aria-hidden="true" />
+          {cleanupMsg}
+        </div>
+      )}
       {statusMsg && <div className="banner notice">{statusMsg}</div>}
 
       {!appState?.gallery_port ? (
@@ -372,8 +595,11 @@ export default function App() {
         <main className="workspace">
           <form className="filters-bar" onSubmit={handleOpenCaptureUrl}>
             <input
-              type="url"
-              placeholder="https://example.com (open in built-in capture window)"
+              type="text"
+              inputMode="url"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="example.com — opens in the built-in capture window"
               value={captureUrl}
               onChange={(e) => setCaptureUrl(e.target.value)}
               style={{ minWidth: "260px", flex: 1 }}
@@ -398,6 +624,56 @@ export default function App() {
               Capture Full Page
             </button>
           </form>
+
+          <section className="capture-panel">
+            <div className="capture-panel-head">
+              <strong>Batch capture</strong>
+              <span className={bridge.running ? "bridge-state on" : "bridge-state"}>
+                {bridge.running
+                  ? `Bridge ON · port ${bridge.port ?? appState?.capture_port} · ` +
+                    `${bridge.queued} queued · ${bridge.captures} received`
+                  : "Bridge OFF — turn it on, then send URLs"}
+              </span>
+            </div>
+            <form onSubmit={handleSendBatch} className="capture-form">
+              <textarea
+                rows={3}
+                spellCheck={false}
+                placeholder={"One URL per line\nexample.com/pricing\nexample.com/login"}
+                value={batchUrls}
+                onChange={(e) => setBatchUrls(e.target.value)}
+              />
+              <div className="filters-bar">
+                <select
+                  value={batchFull ? "full" : "viewport"}
+                  onChange={(e) => setBatchFull(e.target.value === "full")}
+                >
+                  <option value="viewport">Viewport</option>
+                  <option value="full">Full page</option>
+                </select>
+                <input
+                  placeholder="Tags (comma-separated)"
+                  value={batchTags}
+                  onChange={(e) => setBatchTags(e.target.value)}
+                />
+                <input
+                  placeholder="Notes for every capture"
+                  value={batchNotes}
+                  onChange={(e) => setBatchNotes(e.target.value)}
+                />
+                <button type="submit" disabled={busy || !bridge.running}>
+                  Send to extension
+                </button>
+              </div>
+            </form>
+            <p className="fine">
+              Open the ScreenAtlas extension popup and click <strong>Capture queue</strong> to
+              capture these URLs. Any number of URLs works because the extension opens three
+              tabs at a time, shows progress, and resumes after a closed popup. If the bridge
+              port above is not 8766, enter that port in the popup's Bridge field.
+              Page metadata fills any blank app, screen, platform, notes, and tag fields.
+            </p>
+          </section>
 
           <section className="filters-bar">
             <input
@@ -553,9 +829,14 @@ export default function App() {
                 <aside className="detail-panel">
                   <div className="detail-header">
                     <h3>Screenshot #{selectedScreen.id}</h3>
-                    <button className="secondary" onClick={() => setSelectedId(null)}>
-                      Close
-                    </button>
+                    <div className="detail-actions">
+                      <button className="danger" onClick={handleDeleteScreen} disabled={busy}>
+                        Delete
+                      </button>
+                      <button className="secondary" onClick={() => setSelectedId(null)}>
+                        Close
+                      </button>
+                    </div>
                   </div>
                   <ScreenThumb
                     id={selectedScreen.id}
@@ -625,6 +906,57 @@ export default function App() {
             </div>
           )}
         </main>
+      )}
+
+      {dedupeReport && (
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              setDedupeReport(null);
+              setStatusMsg("Duplicate removal cancelled.");
+            }
+          }}
+        >
+          <div className="modal" role="dialog" aria-modal="true" aria-labelledby="dedupe-title">
+            <div className="modal-head">
+              <h2 id="dedupe-title">Remove duplicates</h2>
+              <p className="muted">
+                {dedupeReport.duplicates} screenshot(s) across {dedupeReport.groups.length} source
+                URL(s) will be deleted. The oldest capture of each URL is kept.
+              </p>
+            </div>
+            <ul className="dup-list">
+              {dedupeReport.groups.map((group) => (
+                <li key={group.source_url} className="dup-group">
+                  <span className="dup-url" title={group.source_url}>
+                    {group.source_url}
+                  </span>
+                  <span className="dup-ids">
+                    <span className="pill keep">keep #{group.keep}</span>
+                    <span className="pill remove">remove #{group.remove.join(", #")}</span>
+                  </span>
+                </li>
+              ))}
+            </ul>
+            <div className="modal-actions">
+              <button
+                className="secondary"
+                onClick={() => {
+                  setDedupeReport(null);
+                  setStatusMsg("Duplicate removal cancelled.");
+                }}
+                autoFocus
+              >
+                Cancel
+              </button>
+              <button className="danger" onClick={confirmDuplicateRemoval}>
+                Delete {dedupeReport.duplicates} duplicate(s)
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

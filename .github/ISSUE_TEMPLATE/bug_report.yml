@@ -1,0 +1,71 @@
+name: Bug report
+description: Report behavior that differs from the documentation
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not attach private screenshots, a real `catalog.sqlite3`, personal URLs, notes, or tags.
+        Reduce the report to a synthetic library or a minimal example.
+
+        Report security problems privately to the maintainer instead of opening an issue.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: The exact command or UI action and the result you saw. Include the error text.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+      description: Quote the README or PLAN section if the documentation led you to expect it.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Initialize a library with ...
+        2. Import ...
+        3. Run ...
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Surface
+      options:
+        - CLI
+        - Local gallery
+        - Browser extension
+        - Desktop app (Tauri)
+        - MCP server
+        - Backup or restore
+        - Documentation
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: ScreenAtlas version
+      description: The release tag, or the version in pyproject.toml for a checkout.
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, Python version, browser or WebView2 version, and Node/Rust versions if the desktop shell is involved.
+      placeholder: macOS 15, Python 3.13, Chrome 141
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant output
+      description: Paste command output, bridge log lines, or browser errors. Redact paths, URLs, and IDs you consider private.
+      render: text

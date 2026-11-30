@@ -21,13 +21,14 @@ Manual review of every HTTP handler, filesystem boundary, and process boundary, 
 3. **The gallery accepted cross-site form posts.** A web page could submit a simple `application/x-www-form-urlencoded` POST to the loopback gallery and trigger a local folder import or metadata edit, because that path has no token. POSTs labelled `Sec-Fetch-Site` other than `same-origin`/`none` now return 403. Local tools and the desktop shell (which calls from Rust) send no such header and are unaffected.
 4. **No socket timeout on loopback handlers.** The unauthenticated `/capture/pair` and gallery routes could be used to hold connections open. Both handlers now time out idle connections after 30 seconds.
 5. **Backup and restore containment checks were lexical.** A destination that was a symlink into the library (or into the backup) passed the "must be outside" check. Both checks now compare resolved paths, and restore still refuses a symlinked destination itself.
+6. **MCP refused macOS temporary libraries.** `BoundCatalog` checked every parent directory for links, and macOS routes `/var/folders/...` through the `/var` symlink, so every library or test under the system temporary directory failed before reading. The server now resolves links above the selected root once and binds the resolved components by identity; a link or reparse point at the selected root itself or at the catalog is still refused.
 
 ## Accepted risks
 
 - **Same-user trust boundary.** Any program running as the user can read the capture token, call the gallery, or read the library files directly. The bridge and gallery protect against web-page and cross-origin misuse, not against a hostile local account.
 - **Capture source URLs are user data.** A `file://` provenance URL is stored verbatim; the gallery renders it as a link but browsers block `file:` navigation from an HTTP page.
 - **Desktop launch configuration is trusted.** `SCREENATLAS_REPO_ROOT` and `SCREENATLAS_PYTHON` choose the code and interpreter the shell runs. They are local configuration, not attacker-controlled input.
-- **MCP snapshot limits.** WAL mode, journal/WAL/shm sidecars, symlinked or reparse-point paths, and detected replacement of the catalog are refused. Arbitrary in-place mutation during a request cannot be ruled out, and the server takes a fresh snapshot per call.
+- **MCP snapshot limits.** WAL mode, journal/WAL/shm sidecars, a symlinked library root or catalog, and detected replacement of the catalog are refused. Links above the selected root are resolved once and bound by identity. Arbitrary in-place mutation during a request cannot be ruled out, and the server takes a fresh snapshot per call.
 - **Image fidelity is not a security property.** Full-page captures can omit lazy or fixed content; the documentation asks the user to inspect images before citing them.
 - **No CSRF token on the gallery.** Rejecting cross-site `Sec-Fetch-Site` requests is the mitigation; a browser that does not send the header behaves like a local tool, which the same-user boundary already trusts.
 
@@ -35,11 +36,12 @@ Manual review of every HTTP handler, filesystem boundary, and process boundary, 
 
 - **Python runtime:** no third-party dependencies; the standard library only. Optional extras are `mcp>=1.30,<2` and `Pillow>=9.1`, used only by the MCP server and the `similar` command.
 - **Desktop npm:** `npm audit` reported 0 vulnerabilities for runtime and development dependencies.
-- **Rust crates:** `Cargo.lock` is committed for reproducible builds; `cargo audit` was not available in the review environment, so the crate graph was not audited here.
+- **Rust crates:** `Cargo.lock` is committed for reproducible builds. `cargo audit` was not available in the review environment; CI runs it against that lockfile in the `rust-audit` job, and that job is the authoritative advisory status.
 - **Browser extension:** no third-party code.
 
 ## Verification
 
 - GitHub Actions runs the full test suite on Linux, Windows, and macOS with Python 3.11 and 3.13 (`.github/workflows/ci.yml`), installing the package through `pyproject.toml`.
 - The suite includes the extension manifest allowlist, capture validation and authentication, host-header rejection, gallery escaping and route confinement, backup/restore tamper detection, and MCP snapshot rejection.
-- Not exercised in this review: the extension and desktop app in a live browser session, and `cargo audit`. Treat reported browser behavior as documentation-based until verified on a machine with Chromium or WebView2.
+- The suite passed locally on macOS with Python 3.13 (138 tests), including the MCP snapshot checks after the `/var` symlink fix.
+- Not exercised in this review: the extension and desktop app in a live browser session, a live WebView2 capture, and an MCP harness other than the Python SDK client. Treat reported browser and harness behavior as documentation-based until verified on the relevant machine. CI runs `cargo audit`; it was not run locally during this review.

@@ -29,3 +29,14 @@ jobs:
           python -m pip install ".[mcp,similarity]"
       - name: Run the test suite
         run: python -B -m unittest discover -s tests -t . -v
+
+  rust-audit:
+    name: Rust dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit the committed lockfile
+        run: cargo audit --file desktop/src-tauri/Cargo.lock

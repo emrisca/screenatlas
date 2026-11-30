@@ -36,7 +36,7 @@ A local-first design-reference library for your own screenshots and metadata, ex
 - [x] Create public repository and local project directory.
 - [x] Document scope, architecture, milestones, privacy, and acceptance criteria.
 - [x] Choose packaging and supported Python version; add `pyproject.toml`. (setuptools, Python 3.11+, `screenatlas` command.)
-- [ ] Add a contribution guide and issue templates. (MIT license added in `LICENSE`.)
+- [x] Add a contribution guide and issue templates. (`CONTRIBUTING.md` and `.github/ISSUE_TEMPLATE/`; MIT license added in `LICENSE`.)
 
 ### 1. Catalog and ingestion
 - [x] Define SQLite schema and migrations for screenshots, apps, flows, tags, and provenance.
@@ -76,14 +76,14 @@ A local-first design-reference library for your own screenshots and metadata, ex
 
 ### 6. Browser capture
 - [x] Design an explicit opt-in integration with the user's existing browser; prefer a small extension or other user-controlled bridge over reading browser profile files. (Unpacked MV3 extension plus a loopback bridge; no browser profile files are read.)
-- [x] Let the user capture the current tab's viewport or full page and save the rendered screenshot to the configured library. (Viewport uses Chrome's visible-tab capture; full page uses the debugging protocol, capped at 16,000 px per side. The extension can also collect up to 25 user-supplied http/https URLs in its own background tabs.)
+- [x] Let the user capture the current tab's viewport or full page and save the rendered screenshot to the configured library. (Viewport uses Chrome's visible-tab capture; full page uses the debugging protocol, capped at 16,000 px per side. The extension can also collect any number of user-supplied http/https URLs, three background tabs at a time.)
 - [x] Save capture provenance (URL, title, time, viewport dimensions) and let the user add tags/notes. (URL and UTC time go in the provenance row; title and captured pixel dimensions go in its note because the schema has no columns for them; notes/tags use existing metadata fields.)
 - [x] Do not read/export cookies, credentials, tokens, or browser storage; do not navigate around access controls. (Permissions are activeTab, debugger, and loopback host access only; no content scripts or stored data.)
 - [x] Handle unsupported pages, blocked captures, and browser disconnects with clear errors; never claim a partial capture is complete. (Browser errors and bridge failures are shown in the popup; the server rejects malformed, incomplete, oversized, unpaired, or v1-catalog captures without writing. Fixed or lazy full-page content can still be missing from an otherwise valid image, which the docs state.)
 
 ### 7. Release readiness
 - [x] Add privacy/security review, dependency audit, and cross-platform CI. (Review and accepted risks in `docs/security-review.md`; GitHub Actions runs the suite on Linux, Windows, and macOS with Python 3.11 and 3.13.)
-- [ ] Publish a v0.1 release with limitations, data format, and migration policy.
+- [x] Publish a v0.1 release with limitations, data format, and migration policy. (`docs/release-v0.1.md`, `docs/data-format.md`, and `CHANGELOG.md`; the `v*` tag workflow builds the sdist and wheel and creates the GitHub release.)
 
 ### 8. Desktop shell (Tauri + React)
 - [x] Scaffold a thin Tauri v2 + React desktop app in `desktop/` that wraps `python -m screenatlas serve` and `capture` over loopback without duplicating catalog, import, or MCP logic.
@@ -109,14 +109,18 @@ A local-first design-reference library for your own screenshots and metadata, ex
 - MCP tools should be read-only by default and expose only the configured library.
 - Any future remote inference or sync must be explicit, documented, and opt-in.
 
-## Open decisions
+## Remaining open decisions
 
-- Python version floor and packaging tool.
-- Whether the first UI is CLI-only or includes a local browser gallery.
-- Whether visual embeddings run via a local model, remain an optional plugin, or are deferred.
-- Which metadata fields are required versus optional.
-- License choice for code and separate policy for user-contributed sample data.
+- Whether visual embeddings run via a local model, remain an optional plugin, or stay deferred. The shipped `similar` command is a 64-bit difference hash, not an embedding index.
+- Which metadata fields later versions require versus keep optional.
 
-## Suggested first implementation slice
+Resolved choices (setuptools, Python 3.11+, a local browser gallery, and the MIT license) are recorded in `pyproject.toml`, `LICENSE`, and [docs/data-format.md](docs/data-format.md).
 
-Build the SQLite schema, safe image-folder importer, CLI search, and tests before adding MCP. Then wrap the stable read-only search APIs as MCP tools. This keeps the MCP layer thin and makes core behavior useful without an agent.
+## After v0.1
+
+- Package standalone desktop installers with a bundled Python runtime (Milestone 8).
+- Design an explicit, opt-in image-delivery route for MCP; the current server returns metadata only.
+- Consider opt-in LAN sharing with security warnings; loopback only today.
+- Evaluate semantic visual embeddings behind a pluggable interface.
+- Exercise the browser extension and desktop shell in a live session and record the result, replacing the documentation-based claims.
+- Verify the Hermes connection and at least one other MCP harness.

@@ -1,11 +1,14 @@
 import argparse
 import json
+import os
 from pathlib import Path
 import sqlite3
+import threading
+import time
 
 from .importer import import_png, import_png_folder
 from .library import init_catalog, migrate_catalog
-from .metadata import edit_metadata, remove_screenshot
+from .metadata import edit_metadata, remove_duplicates, remove_screenshot
 from .browse import explain_search, filter_screenshots, full_text_search, read_screenshots
 from .settings import selected_library
 
@@ -28,6 +31,21 @@ def port_number(value):
     except ValueError:
         pass
     raise argparse.ArgumentTypeError("must be a port between 0 and 65535")
+
+
+def exit_when_parent_gone(parent_pid, interval=1.0):
+    """Stop a desktop-started bridge once the app that owns it has exited."""
+    def watch():
+        while True:
+            time.sleep(interval)
+            try:
+                os.kill(parent_pid, 0)
+            except ProcessLookupError:
+                os._exit(0)
+            except PermissionError:
+                continue
+
+    threading.Thread(target=watch, name="parent-watchdog", daemon=True).start()
 
 
 def main():
@@ -65,6 +83,11 @@ def main():
     remove = commands.add_parser("remove", help="remove a catalog entry and keep image files")
     remove.add_argument("root", type=Path, help="existing version 2 library directory")
     remove.add_argument("id", type=int, help="screenshot ID")
+    duplicates = commands.add_parser("duplicates",
+                                    help="find screenshots that repeat one source URL")
+    duplicates.add_argument("root", type=Path, help="existing version 2 library directory")
+    duplicates.add_argument("--apply", action="store_true",
+                           help="delete the newer duplicates and their managed images")
     listing = commands.add_parser("list", help="list screenshots in ID order")
     listing.add_argument("root", type=Path, help="existing library directory")
     show = commands.add_parser("show", help="show a screenshot by ID")
@@ -92,6 +115,8 @@ def main():
     capture = commands.add_parser("capture", help="serve the loopback browser-capture bridge")
     capture.add_argument("root", nargs="?", type=Path, help="library folder (defaults to the saved selection)")
     capture.add_argument("--port", type=port_number, default=8766, help="loopback port, 0 for any free port (default 8766)")
+    capture.add_argument("--parent-pid", type=positive_integer,
+                         help="exit when this process is gone (used by the desktop app)")
     backup = commands.add_parser("backup", help="copy a library to a new folder and verify it")
     backup.add_argument("root", type=Path, help="existing library directory")
     backup.add_argument("destination", type=Path, help="new or empty backup directory")
@@ -124,6 +149,17 @@ def main():
         elif args.command == "remove":
             remove_screenshot(args.root, args.id)
             print(f"Removed screenshot {args.id} from the catalog; image files were kept.")
+        elif args.command == "duplicates":
+            result = remove_duplicates(args.root, apply=args.apply)
+            if not result["groups"]:
+                print("No duplicate source URLs found.")
+            elif result["applied"]:
+                print(f"Removed {len(result['removed'])} duplicate(s) across "
+                      f"{len(result['groups'])} source URL(s).")
+            else:
+                print(json.dumps(result["groups"], ensure_ascii=True, indent=2))
+                print(f"{result['duplicates']} duplicate(s) across {len(result['groups'])} source "
+                      f"URL(s); re-run with --apply to remove them.")
         elif args.command == "similar":
             from .similarity import find_similar
             print(json.dumps(find_similar(args.root, args.id, args.limit), ensure_ascii=True, indent=2))
@@ -157,6 +193,8 @@ def main():
             from .capture import capture_server
             root = args.root if args.root is not None else selected_library()
             server = capture_server(root, args.port)
+            if args.parent_pid is not None:
+                exit_when_parent_gone(args.parent_pid)
             host, port = server.server_address[:2]
             print(f"Capture bridge for {root} at http://{host}:{port}/ (loopback only; press Ctrl+C to stop)")
             print("Pairing token (valid for this run): " + server.token)

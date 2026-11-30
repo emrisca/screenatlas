@@ -1,6 +1,7 @@
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::fs::File;
 use std::io::Read;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -89,6 +90,20 @@ fn free_loopback_port() -> Result<u16, String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     Ok(port)
+}
+
+fn port_is_free(port: u16) -> bool {
+    TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+/// Prefer the extension's default port, but never fail just because it is taken by
+/// a stale bridge or another program.
+fn choose_capture_port(preferred: u16) -> Result<u16, String> {
+    if port_is_free(preferred) {
+        Ok(preferred)
+    } else {
+        free_loopback_port()
+    }
 }
 
 fn wait_for_healthz(port: u16) -> Result<(), String> {
@@ -249,37 +264,121 @@ fn cdp_call(
     Err("In-app WebView capture is currently implemented on Windows".to_string())
 }
 
-fn ensure_capture_bridge(state: &ManagedState) -> Result<u16, String> {
-    let mut inner = state.0.lock().map_err(|e| e.to_string())?;
-    let port = inner.capture_port;
-    if inner.capture_child.is_none() {
-        let root = inner
-            .library_root
-            .clone()
-            .ok_or_else(|| "Open a library before capturing".to_string())?;
-        let port_str = port.to_string();
-        let child = Command::new(python_bin())
-            .current_dir(&inner.repo_root)
-            .args(["-m", "screenatlas", "capture", &root, "--port", &port_str])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("Failed to start capture bridge: {e}"))?;
-        inner.capture_child = Some(child);
-    }
-    drop(inner);
-
+fn wait_for_capture_health(port: u16, expected_root: &str) -> Result<(), String> {
     let health_url = format!("http://127.0.0.1:{port}/capture/health");
     let deadline = Instant::now() + Duration::from_secs(6);
+    let expected = std::fs::canonicalize(expected_root).ok();
     while Instant::now() < deadline {
         if let Ok(resp) = ureq::get(&health_url).timeout(Duration::from_millis(400)).call() {
             if resp.status() == 200 {
-                return Ok(port);
+                let reported = resp
+                    .into_json::<Value>()
+                    .ok()
+                    .and_then(|v| v.get("library").and_then(|l| l.as_str()).map(str::to_string));
+                if let (Some(expected), Some(reported)) = (&expected, reported.as_deref()) {
+                    if std::fs::canonicalize(reported).ok().as_deref() != Some(expected.as_path()) {
+                        return Err(format!(
+                            "Capture bridge on 127.0.0.1:{port} serves a different library; stop the other bridge and try again"
+                        ));
+                    }
+                }
+                return Ok(());
             }
         }
         std::thread::sleep(Duration::from_millis(120));
     }
     Err(format!("Capture bridge did not become ready on 127.0.0.1:{port}"))
+}
+
+fn capture_bridge_log_path() -> PathBuf {
+    std::env::temp_dir().join("screenatlas-capture-bridge.log")
+}
+
+fn start_capture_bridge(repo_root: &Path, root: &str, port: u16) -> Result<Child, String> {
+    // A pipe that nobody drains breaks every response once the app exits, and the
+    // bridge outlives the app with no way to learn its error. Log to a file instead
+    // and let the bridge stop itself when this process is gone.
+    let log_path = capture_bridge_log_path();
+    let log = File::create(&log_path)
+        .map_err(|e| format!("Failed to open the capture bridge log: {e}"))?;
+    let mut child = Command::new(python_bin())
+        .current_dir(repo_root)
+        .args([
+            "-m",
+            "screenatlas",
+            "capture",
+            root,
+            "--port",
+            &port.to_string(),
+            "--parent-pid",
+            &std::process::id().to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log))
+        .spawn()
+        .map_err(|e| format!("Failed to start capture bridge: {e}"))?;
+    if let Err(err) = wait_for_capture_health(port, root) {
+        let _ = child.kill();
+        let _ = child.wait();
+        let detail = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let detail = detail.trim();
+        return Err(if detail.is_empty() {
+            err
+        } else {
+            format!("{err}: {detail}")
+        });
+    }
+    Ok(child)
+}
+
+fn capture_child_running(inner: &mut InnerState) -> bool {
+    let exited = match inner.capture_child.as_mut() {
+        Some(child) => !matches!(child.try_wait(), Ok(None)),
+        None => false,
+    };
+    if exited {
+        inner.capture_child = None;
+    }
+    inner.capture_child.is_some()
+}
+
+fn ensure_capture_bridge(state: &ManagedState) -> Result<u16, String> {
+    let mut inner = state.0.lock().map_err(|e| e.to_string())?;
+    if !capture_child_running(&mut inner) {
+        let root = inner
+            .library_root
+            .clone()
+            .ok_or_else(|| "Open a library before capturing".to_string())?;
+        let port = choose_capture_port(inner.capture_port)?;
+        let child = start_capture_bridge(&inner.repo_root, &root, port)?;
+        inner.capture_port = port;
+        inner.capture_child = Some(child);
+    }
+    Ok(inner.capture_port)
+}
+
+fn bridge_http_error(err: ureq::Error) -> String {
+    match err {
+        ureq::Error::Status(_, response) => response
+            .into_json::<Value>()
+            .ok()
+            .and_then(|v| v.get("detail").and_then(|d| d.as_str()).map(str::to_string))
+            .unwrap_or_else(|| "The capture bridge rejected the request".to_string()),
+        other => other.to_string(),
+    }
+}
+
+fn bridge_run_token(port: u16) -> Result<String, String> {
+    let resp = ureq::get(&format!("http://127.0.0.1:{port}/capture/pair"))
+        .timeout(Duration::from_secs(5))
+        .call()
+        .map_err(bridge_http_error)?;
+    let payload = resp.into_json::<Value>().map_err(|e| e.to_string())?;
+    payload
+        .get("token")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| "The capture bridge did not return a pairing token".to_string())
 }
 
 #[tauri::command]
@@ -295,7 +394,7 @@ async fn capture_webview(
     let eval_res = cdp_call(
         &win,
         "Runtime.evaluate",
-        r#"{"expression":"JSON.stringify({url:location.href,title:document.title||'',width:window.innerWidth,height:window.innerHeight})","returnByValue":true}"#,
+        r#"{"expression":"(() => { const meta = (s) => { const n = document.querySelector(s); return n && typeof n.content === 'string' ? n.content.trim() : ''; }; return JSON.stringify({url: location.href, title: (document.title || '').trim(), width: window.innerWidth, height: window.innerHeight, metadata: {title: (document.title || '').trim(), site_name: meta('meta[property=\"og:site_name\"]') || meta('meta[name=\"application-name\"]'), description: meta('meta[name=\"description\"]') || meta('meta[property=\"og:description\"]'), keywords: meta('meta[name=\"keywords\"]'), generator: meta('meta[name=\"generator\"]'), og_type: meta('meta[property=\"og:type\"]')}}); })()","returnByValue":true}"#,
     )?;
     let meta_str = eval_res
         .pointer("/result/value")
@@ -308,6 +407,10 @@ async fn capture_webview(
         .ok_or_else(|| "Missing page URL".to_string())?
         .to_string();
     let page_title = meta.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut page_metadata = meta.get("metadata").cloned().unwrap_or(Value::Null);
+    if !page_metadata.is_object() {
+        page_metadata = serde_json::json!({});
+    }
     let shot_b64 = if full_page {
         let metrics = cdp_call(&win, "Page.getLayoutMetrics", "{}")?;
         let size = metrics
@@ -368,7 +471,8 @@ async fn capture_webview(
         "image": shot_b64,
         "url": page_url,
         "title": page_title,
-        "full_page": full_page
+        "full_page": full_page,
+        "metadata": page_metadata
     });
     let capture_resp = ureq::post(&format!("http://127.0.0.1:{port}/capture"))
         .set("X-ScreenAtlas-Token", token)
@@ -379,6 +483,69 @@ async fn capture_webview(
         .map_err(|e| e.to_string())?;
 
     Ok(capture_resp)
+}
+
+#[tauri::command]
+async fn capture_bridge_status(state: State<'_, ManagedState>) -> Result<Value, String> {
+    let running_port = {
+        let mut inner = state.0.lock().map_err(|e| e.to_string())?;
+        if capture_child_running(&mut inner) {
+            Some(inner.capture_port)
+        } else {
+            None
+        }
+    };
+    let port = match running_port {
+        Some(port) => port,
+        None => {
+            return Ok(serde_json::json!({
+                "running": false, "queued": 0, "captures": 0,
+                "last_capture_at": Value::Null, "last_url": Value::Null
+            }));
+        }
+    };
+    let token = bridge_run_token(port)?;
+    let resp = ureq::get(&format!("http://127.0.0.1:{port}/capture/status"))
+        .set("X-ScreenAtlas-Token", &token)
+        .timeout(Duration::from_secs(5))
+        .call()
+        .map_err(bridge_http_error)?;
+    let mut payload = resp.into_json::<Value>().map_err(|e| e.to_string())?;
+    if let Some(map) = payload.as_object_mut() {
+        map.insert("running".to_string(), Value::Bool(true));
+        map.insert("port".to_string(), serde_json::json!(port));
+    }
+    Ok(payload)
+}
+
+#[tauri::command]
+fn queue_capture_urls(
+    urls: Vec<String>,
+    full_page: bool,
+    tags: Vec<String>,
+    notes: Option<String>,
+    state: State<'_, ManagedState>,
+) -> Result<Value, String> {
+    let port = {
+        let mut inner = state.0.lock().map_err(|e| e.to_string())?;
+        if !capture_child_running(&mut inner) {
+            return Err("Turn on the Capture Bridge before sending URLs".to_string());
+        }
+        inner.capture_port
+    };
+    let token = bridge_run_token(port)?;
+    let payload = serde_json::json!({
+        "urls": urls,
+        "full_page": full_page,
+        "tags": tags,
+        "notes": notes
+    });
+    let resp = ureq::post(&format!("http://127.0.0.1:{port}/capture/queue"))
+        .set("X-ScreenAtlas-Token", &token)
+        .timeout(Duration::from_secs(10))
+        .send_json(payload)
+        .map_err(bridge_http_error)?;
+    resp.into_json::<Value>().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -424,7 +591,7 @@ fn open_library(
 }
 
 #[tauri::command]
-fn fetch_screens(query: String, state: State<'_, ManagedState>) -> Result<Value, String> {
+async fn fetch_screens(query: String, state: State<'_, ManagedState>) -> Result<Value, String> {
     let port = {
         let inner = state.0.lock().map_err(|e| e.to_string())?;
         inner
@@ -444,7 +611,7 @@ fn fetch_screens(query: String, state: State<'_, ManagedState>) -> Result<Value,
 }
 
 #[tauri::command]
-fn update_screen(id: u64, payload: Value, state: State<'_, ManagedState>) -> Result<Value, String> {
+async fn update_screen(id: u64, payload: Value, state: State<'_, ManagedState>) -> Result<Value, String> {
     let port = {
         let inner = state.0.lock().map_err(|e| e.to_string())?;
         inner
@@ -460,7 +627,55 @@ fn update_screen(id: u64, payload: Value, state: State<'_, ManagedState>) -> Res
 }
 
 #[tauri::command]
-fn import_folder(folder: String, state: State<'_, ManagedState>) -> Result<Value, String> {
+async fn delete_screen(id: u64, state: State<'_, ManagedState>) -> Result<Value, String> {
+    let port = {
+        let inner = state.0.lock().map_err(|e| e.to_string())?;
+        inner
+            .gallery_port
+            .ok_or_else(|| "No library is currently open".to_string())?
+    };
+    let url = format!("http://127.0.0.1:{port}/api/screens/{id}");
+    let resp = ureq::delete(&url)
+        .timeout(Duration::from_secs(10))
+        .call()
+        .map_err(bridge_http_error)?;
+    resp.into_json::<Value>().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn find_duplicates(state: State<'_, ManagedState>) -> Result<Value, String> {
+    let port = {
+        let inner = state.0.lock().map_err(|e| e.to_string())?;
+        inner
+            .gallery_port
+            .ok_or_else(|| "No library is currently open".to_string())?
+    };
+    let url = format!("http://127.0.0.1:{port}/api/duplicates");
+    let resp = ureq::get(&url)
+        .timeout(Duration::from_secs(10))
+        .call()
+        .map_err(bridge_http_error)?;
+    resp.into_json::<Value>().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn remove_duplicates(state: State<'_, ManagedState>) -> Result<Value, String> {
+    let port = {
+        let inner = state.0.lock().map_err(|e| e.to_string())?;
+        inner
+            .gallery_port
+            .ok_or_else(|| "No library is currently open".to_string())?
+    };
+    let url = format!("http://127.0.0.1:{port}/api/duplicates");
+    let resp = ureq::post(&url)
+        .timeout(Duration::from_secs(30))
+        .send_json(serde_json::json!({}))
+        .map_err(bridge_http_error)?;
+    resp.into_json::<Value>().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn import_folder(folder: String, state: State<'_, ManagedState>) -> Result<Value, String> {
     let port = {
         let inner = state.0.lock().map_err(|e| e.to_string())?;
         inner
@@ -476,7 +691,7 @@ fn import_folder(folder: String, state: State<'_, ManagedState>) -> Result<Value
 }
 
 #[tauri::command]
-fn get_screen_image(id: u64, state: State<'_, ManagedState>) -> Result<String, String> {
+async fn get_screen_image(id: u64, state: State<'_, ManagedState>) -> Result<String, String> {
     let port = {
         let inner = state.0.lock().map_err(|e| e.to_string())?;
         inner
@@ -503,19 +718,14 @@ fn toggle_capture(enable: bool, state: State<'_, ManagedState>) -> Result<AppSta
         inner.stop_capture();
         return Ok(dto_from(&inner));
     }
-    if inner.capture_child.is_none() {
+    if !capture_child_running(&mut inner) {
         let root = inner
             .library_root
             .clone()
             .ok_or_else(|| "Open a library before starting the capture bridge".to_string())?;
-        let port_str = inner.capture_port.to_string();
-        let child = Command::new(python_bin())
-            .current_dir(&inner.repo_root)
-            .args(["-m", "screenatlas", "capture", &root, "--port", &port_str])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("Failed to start capture bridge: {e}"))?;
+        let port = choose_capture_port(inner.capture_port)?;
+        let child = start_capture_bridge(&inner.repo_root, &root, port)?;
+        inner.capture_port = port;
         inner.capture_child = Some(child);
     }
     Ok(dto_from(&inner))
@@ -543,7 +753,12 @@ pub fn run() {
             get_screen_image,
             toggle_capture,
             open_capture_window,
-            capture_webview
+            capture_webview,
+            capture_bridge_status,
+            queue_capture_urls,
+            delete_screen,
+            find_duplicates,
+            remove_duplicates
         ])
         .run(tauri::generate_context!())
         .expect("error while running ScreenAtlas desktop");

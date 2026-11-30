@@ -14,7 +14,7 @@ from unittest.mock import patch
 import zlib
 
 from screenatlas import library
-from screenatlas.capture import capture_server
+from screenatlas.capture import METADATA_LIMITS, capture_server
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -140,6 +140,67 @@ class CaptureTests(unittest.TestCase):
         self.assertIn("untitled page", note)
         self.assertIn("1x1 px full page", note)
 
+    def test_page_metadata_fills_blank_catalog_fields(self):
+        long_description = "Cart and totals " + "x" * 1200
+        metadata = {
+            "title": "Checkout  Example",
+            "site_name": "Example Shop",
+            "description": long_description,
+            "keywords": "cart, checkout, cart, ,payments",
+            "generator": "Shopify 7.0",
+            "og_type": "website",
+        }
+        response, data = self.capture({"metadata": metadata, "title": None,
+                                       "tags": None, "notes": None})
+        self.assertEqual(response.status, 200, data)
+        result = json.loads(data)
+        with closing(sqlite3.connect(self.catalog)) as db:
+            app, platform, screen, notes = db.execute(
+                "SELECT a.name, m.platform, m.screen, m.notes FROM screenshot_metadata m "
+                "LEFT JOIN apps a ON a.id = m.app_id WHERE m.screenshot_id = ?",
+                (result["id"],)).fetchone()
+            tags = [row[0] for row in db.execute(
+                "SELECT t.name FROM screenshot_tags st JOIN tags t ON t.id = st.tag_id "
+                "WHERE st.screenshot_id = ? ORDER BY t.name", (result["id"],))]
+        self.assertEqual(app, "Example Shop")
+        self.assertEqual(platform, "Web")
+        self.assertEqual(screen, "Checkout Example")
+        self.assertEqual(len(notes), METADATA_LIMITS["description"])
+        self.assertTrue(notes.startswith("Cart and totals"))
+        self.assertEqual(tags, ["Shopify", "cart", "checkout", "payments"])
+
+    def test_user_notes_and_tags_win_over_page_metadata(self):
+        metadata = {"site_name": "Example Shop", "title": "Page title",
+                    "description": "Auto description", "keywords": "auto, checkout"}
+        response, data = self.capture({"metadata": metadata})
+        self.assertEqual(response.status, 200, data)
+        result = json.loads(data)
+        with closing(sqlite3.connect(self.catalog)) as db:
+            app, screen, notes = db.execute(
+                "SELECT a.name, m.screen, m.notes FROM screenshot_metadata m "
+                "LEFT JOIN apps a ON a.id = m.app_id WHERE m.screenshot_id = ?",
+                (result["id"],)).fetchone()
+            tags = {row[0] for row in db.execute(
+                "SELECT t.name FROM screenshot_tags st JOIN tags t ON t.id = st.tag_id "
+                "WHERE st.screenshot_id = ?", (result["id"],))}
+        self.assertEqual((app, screen), ("Example Shop", "Page title"))
+        self.assertEqual(notes, "Look at the cart")
+        self.assertEqual(tags, {"auto", "checkout", "mobile"})
+
+    def test_invalid_metadata_is_rejected_without_writes(self):
+        cases = {
+            "not an object": "Example Shop",
+            "list": ["title"],
+            "unknown field": {"twitter_card": "summary"},
+            "non-string value": {"title": 5},
+        }
+        for name, metadata in cases.items():
+            with self.subTest(case=name):
+                response, data = self.capture({"metadata": metadata})
+                self.assertEqual(response.status, 400, (name, data))
+        self.assertEqual(self.rows(), [])
+        self.assertFalse((self.root / "screens").exists())
+
     def test_duplicate_capture_is_reported_without_changing_the_catalog(self):
         first = json.loads(self.capture()[1])
         response, data = self.capture({"notes": "different", "tags": ["new"]})
@@ -165,6 +226,170 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(response.status, 401, data)
         self.assertEqual(self.rows(), [])
         self.assertFalse((self.root / "screens").exists())
+
+    def test_extension_origins_get_cors_and_preflight_headers(self):
+        origin = "chrome-extension://abcdefghijklmnop"
+        response, data = self.request("GET", "/capture/pair", headers={"Origin": origin})
+        self.assertEqual(response.status, 200, data)
+        self.assertEqual(response.getheader("Access-Control-Allow-Origin"), origin)
+
+        response, _ = self.request("GET", "/capture/pair",
+                                   headers={"Origin": "https://evil.example"})
+        self.assertIsNone(response.getheader("Access-Control-Allow-Origin"))
+
+        response, data = self.request("OPTIONS", "/capture", headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type, x-screenatlas-token",
+            "Access-Control-Request-Private-Network": "true",
+        })
+        self.assertEqual(response.status, 204, data)
+        self.assertEqual(response.getheader("Access-Control-Allow-Origin"), origin)
+        self.assertIn("post", response.getheader("Access-Control-Allow-Methods").lower())
+        allowed = response.getheader("Access-Control-Allow-Headers").lower()
+        self.assertIn("content-type", allowed)
+        self.assertIn("x-screenatlas-token", allowed)
+        self.assertEqual(response.getheader("Access-Control-Allow-Private-Network"), "true")
+
+    def test_desktop_queue_roundtrip_reports_status_and_clears(self):
+        urls = ["https://example.test/pricing", "https://example.test/login"]
+        payload = {"urls": urls + [urls[0]], "full_page": True,
+                   "tags": ["batch"], "notes": "From the desktop app"}
+        response, data = self.request("POST", "/capture/queue", body=json.dumps(payload),
+                                      headers={"Content-Type": "application/json",
+                                               "X-ScreenAtlas-Token": self.token})
+        self.assertEqual(response.status, 200, data)
+        queued = json.loads(data)
+        self.assertEqual(queued["queued"], 2)
+        self.assertEqual(queued["queue"]["urls"], urls)
+        self.assertTrue(queued["queue"]["full_page"])
+
+        response, data = self.request("GET", "/capture/queue",
+                                      headers={"X-ScreenAtlas-Token": self.token})
+        self.assertEqual(json.loads(data)["queue"]["urls"], urls)
+        response, _ = self.request("GET", "/capture/queue")
+        self.assertEqual(response.status, 401)
+
+        response, data = self.request("GET", "/capture/status",
+                                      headers={"X-ScreenAtlas-Token": self.token})
+        status = json.loads(data)
+        self.assertEqual((status["queued"], status["captures"]), (2, 0))
+        response, _ = self.request("GET", "/capture/status")
+        self.assertEqual(response.status, 401)
+
+        self.capture()
+        response, data = self.request("GET", "/capture/status",
+                                      headers={"X-ScreenAtlas-Token": self.token})
+        status = json.loads(data)
+        self.assertEqual(status["captures"], 1)
+        self.assertEqual(status["last_url"], "https://example.test/checkout")
+
+        response, data = self.request("DELETE", "/capture/queue",
+                                      headers={"X-ScreenAtlas-Token": self.token})
+        self.assertEqual(response.status, 200, data)
+        response, data = self.request("GET", "/capture/status",
+                                      headers={"X-ScreenAtlas-Token": self.token})
+        self.assertEqual(json.loads(data)["queued"], 0)
+
+    def test_desktop_queue_acknowledges_urls_so_a_run_can_resume(self):
+        urls = [f"https://example.test/page-{index}" for index in range(4)]
+        response, data = self.request("POST", "/capture/queue",
+                                      body=json.dumps({"urls": urls}),
+                                      headers={"Content-Type": "application/json",
+                                               "X-ScreenAtlas-Token": self.token})
+        self.assertEqual(response.status, 200, data)
+        self.assertEqual(json.loads(data)["queue"]["done"], [])
+
+        for url in urls[:2]:
+            response, data = self.request("POST", "/capture/queue/ack",
+                                          body=json.dumps({"url": url}),
+                                          headers={"Content-Type": "application/json",
+                                                   "X-ScreenAtlas-Token": self.token})
+            self.assertEqual(response.status, 200, data)
+            self.assertEqual(json.loads(data)["queued"], len(urls) - urls.index(url) - 1)
+
+        # A repeated ack must not make the run go backwards or count twice.
+        response, data = self.request("POST", "/capture/queue/ack",
+                                      body=json.dumps({"url": urls[0]}),
+                                      headers={"Content-Type": "application/json",
+                                               "X-ScreenAtlas-Token": self.token})
+        self.assertEqual(response.status, 200, data)
+        self.assertEqual(json.loads(data)["queued"], 2)
+
+        response, data = self.request("GET", "/capture/status",
+                                      headers={"X-ScreenAtlas-Token": self.token})
+        status = json.loads(data)
+        self.assertEqual(status["queued"], 2)
+        self.assertGreaterEqual(status["completed"], 2)
+
+        # The URL list itself is untouched, so a reopened popup still knows the whole batch.
+        response, data = self.request("GET", "/capture/queue",
+                                      headers={"X-ScreenAtlas-Token": self.token})
+        queue = json.loads(data)["queue"]
+        self.assertEqual(queue["urls"], urls)
+        self.assertEqual(set(queue["done"]), set(urls[:2]))
+
+        response, data = self.request("POST", "/capture/queue/ack",
+                                      body=json.dumps({"url": "https://example.test/not-queued"}),
+                                      headers={"Content-Type": "application/json",
+                                               "X-ScreenAtlas-Token": self.token})
+        self.assertEqual(response.status, 400, data)
+        response, _ = self.request("POST", "/capture/queue/ack",
+                                   body=json.dumps({"url": urls[0]}),
+                                   headers={"Content-Type": "application/json"})
+        self.assertEqual(response.status, 401)
+
+        response, _ = self.request("DELETE", "/capture/queue",
+                                   headers={"X-ScreenAtlas-Token": self.token})
+        self.assertEqual(response.status, 200)
+        response, data = self.request("POST", "/capture/queue/ack",
+                                      body=json.dumps({"url": urls[0]}),
+                                      headers={"Content-Type": "application/json",
+                                               "X-ScreenAtlas-Token": self.token})
+        self.assertEqual(response.status, 409, data)
+
+    def test_desktop_queue_accepts_large_batches(self):
+        urls = [f"https://example.test/page-{index}" for index in range(60)]
+        response, data = self.request("POST", "/capture/queue",
+                                      body=json.dumps({"urls": urls}),
+                                      headers={"Content-Type": "application/json",
+                                               "X-ScreenAtlas-Token": self.token})
+        self.assertEqual(response.status, 200, data)
+        queued = json.loads(data)
+        self.assertEqual(queued["queued"], 60)
+        self.assertEqual(queued["queue"]["urls"], urls)
+
+    def test_desktop_queue_rejects_unsupported_urls(self):
+        cases = ("not a list", [], ["javascript:alert(1)"],
+                 ["ftp://example.test/file"], None)
+        for urls in cases:
+            with self.subTest(urls=urls):
+                response, data = self.request("POST", "/capture/queue",
+                                              body=json.dumps({"urls": urls}),
+                                              headers={"Content-Type": "application/json",
+                                                       "X-ScreenAtlas-Token": self.token})
+                self.assertEqual(response.status, 400, data)
+        response, _ = self.request("POST", "/capture/queue",
+                                   body=json.dumps({"urls": ["https://example.test"]}),
+                                   headers={"Content-Type": "application/json"})
+        self.assertEqual(response.status, 401)
+
+    def test_capture_bridge_exits_when_its_parent_is_gone(self):
+        # The desktop app passes its own PID so a bridge never outlives it and squats the port.
+        gone = subprocess.Popen([sys.executable, "-B", "-c", "pass"])
+        gone.wait()
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-m", "screenatlas", "capture", str(self.root),
+             "--port", "0", "--parent-pid", str(gone.pid)],
+            cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+        def stop():
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+        self.addCleanup(stop)
+        self.assertEqual(process.wait(timeout=10), 0)
 
     def test_only_loopback_hosts_are_served(self):
         for path in ("/capture/pair", "/capture/health"):
@@ -243,14 +468,15 @@ class CaptureTests(unittest.TestCase):
             self.assertNotIn(forbidden, script)
         for required in ("/capture/pair", "captureVisibleTab", "Page.captureScreenshot",
                          "X-ScreenAtlas-Token", "Page.navigate", "Runtime.evaluate",
-                         "chrome.tabs.create", "MAX_COLLECTION_URLS"):
+                         "chrome.tabs.create", "CHUNK_SIZE"):
             self.assertIn(required, script)
         self.assertIn("http:", script)
         self.assertIn("https:", script)
         self.assertNotIn('"tabs"', manifest["permissions"])
         page = (extension / "popup.html").read_text(encoding="utf-8")
+        self.assertNotIn("MAX_COLLECTION_URLS", script)
         for required in ("Collect from URLs", 'id="urls"', 'id="mode"', 'id="collect"',
-                         'id="stop"', 'id="progress"'):
+                         'id="stop"', 'id="progress"', 'id="bar"'):
             self.assertIn(required, page)
 
     def test_desktop_capture_posts_the_bridge_image_field(self):
@@ -268,6 +494,7 @@ class CaptureTests(unittest.TestCase):
                                 cwd=REPO_ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--port", result.stdout)
+        self.assertIn("--parent-pid", result.stdout)
 
 
 if __name__ == "__main__":

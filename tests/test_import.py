@@ -279,9 +279,12 @@ class ImportTests(unittest.TestCase):
         real_publish = getattr(Path, publication_method)
 
         def winner_appears_before_publish(path, destination):
-            if Path(destination) == target:
+            # Path.hardlink_to is called as target.hardlink_to(staged), so ``path``
+            # is the destination being published and ``destination`` is the staged
+            # file. Simulate another writer occupying the destination first.
+            if Path(path) == target:
                 target.write_bytes(winner)
-                raise FileExistsError(destination)
+                raise FileExistsError(path)
             return real_publish(path, destination)
 
         with patch.object(Path, publication_method, winner_appears_before_publish):

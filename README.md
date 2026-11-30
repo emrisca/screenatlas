@@ -2,7 +2,7 @@
 
 A local-first, personal UI screenshot library with searchable metadata, an MCP server, and agent skills. See [PLAN.md](PLAN.md) for the roadmap.
 
-The project is at an early stage. It is intended for screenshots and data you own or are authorized to use. The core design goal is to keep the library on your machine and avoid uploading screenshots by default.
+Version 0.1.0 is the first alpha release; see the [release notes](docs/release-v0.1.md) and [CHANGELOG.md](CHANGELOG.md). The project is intended for screenshots and data you own or are authorized to use. The core design goal is to keep the library on your machine and avoid uploading screenshots by default.
 
 ## Install
 
@@ -28,7 +28,7 @@ No screenshots are imported and nothing is uploaded.
 
 ## Migrate a version 1 catalog
 
-Existing version 1 libraries remain usable without migration. To add the version 2 metadata, app, flow, tag and provenance tables, run `python3 -m screenatlas migrate "library-directory"` with no other program modifying the library. Migration is transactional and can be retried; it preserves screenshot rows and image files. Running it on a version 2 catalog is a no-op.
+Existing version 1 libraries remain usable without migration. To add the version 2 metadata, app, flow, tag and provenance tables, run `python3 -m screenatlas migrate "library-directory"` with no other program modifying the library. Migration is transactional and can be retried; it preserves screenshot rows and image files. Running it on a version 2 catalog is a no-op. The catalog schema, backup manifest, compatibility rules, and migration policy are documented in [docs/data-format.md](docs/data-format.md).
 
 ## Import local PNGs
 
@@ -50,6 +50,10 @@ For a version 2 library, use `python3 -m screenatlas edit "library-directory" ID
 To change only tags, use `python3 -m screenatlas tag "library-directory" ID --tag "login" --tag "mobile"` to replace the set, or use `--clear-tags` to clear it. The `edit` tag options remain available.
 
 `python3 -m screenatlas remove "library-directory" ID` removes the screenshot and its dependent catalog records, leaving image and source files in place. Reimporting the same PNG reuses the existing image file and creates a new catalog entry; its previous metadata is not restored. Metadata editing and removal require explicit migration of version 1 libraries. Use these commands when no other program is modifying the library.
+
+## Remove duplicate captures
+
+A repeated batch run can capture the same page more than once. `python3 -m screenatlas duplicates "library-directory"` groups screenshots that share one `source_url` and reports each group's `keep` ID (the oldest) and `remove` IDs. It only reports; add `--apply` to delete the newer catalog entries and their managed `screens/<sha256>.png` files. Screenshots with no source URL are never grouped. Review the report before applying, because the deleted images are not kept and the action cannot be undone. The desktop app's **Remove Duplicates** button runs the same comparison, then lists every affected source URL with its `keep` and `remove` IDs; after you confirm, the removed tiles disappear immediately and the catalog rows and files are deleted in batched statements in the background.
 
 ## Browse the catalog
 
@@ -79,9 +83,11 @@ It serves only `127.0.0.1` (default port 8766), prints a token that is valid for
 
 Load `browser-extension/` as an unpacked extension in a Chromium-based browser (`chrome://extensions` → Developer mode → Load unpacked). The popup shows the current tab and two buttons: **Capture viewport** and **Capture full page**. Each click captures that tab once; the extension has no background worker and does not store data, read cookies, passwords, history, tokens, or page storage, and does not navigate tabs you already have open. It fetches the run token from the loopback bridge and sends nothing else; the bridge URL is visible in the popup and can be changed for a non-default port. Any program running as your user can also read that token, so the bridge is a same-user trust boundary.
 
-**Collect from URLs** accepts up to 25 `http://` or `https://` addresses, one per line. For each address the extension opens its own background tab, waits for it to load, captures the viewport or full page, sends it to the bridge, and closes that tab. Existing tabs are never reused, navigated, or closed, and each capture records the entered URL plus the final loaded URL and page title when the page permits inspection. The popup shows per-URL results and a **Stop** control; keep the popup open while a collection runs, because closing it aborts the loop and asks the browser to close any tabs the collection opened. A page that does not finish loading times out after 30 seconds and the remaining addresses continue.
+When the desktop app runs the capture bridge, the app's **Batch capture** panel sends any number of `http://` or `https://` URLs to the same bridge. Open the extension popup and click **Capture queue** to capture them in background tabs. The extension acknowledges each URL to the bridge after it finishes, so if the popup closes mid-run, reopening it shows **Resume (N left)** and continues after the URLs already processed; the queue is cleared only when every URL is done. Queue and status endpoints require the run token, and the bridge answers CORS preflights only for browser-extension origins. The app stops the bridge when it exits, and it reports a port other than 8766 if the default is already in use.
 
-Captures are saved as managed `screens/<sha256>.png` files. A new capture records the source URL and UTC capture time in the catalog's provenance row, plus a note with the page title and the captured pixel size (`viewport` or `full page`); the existing title-free columns are reused rather than changing the catalog schema. Your tags and notes go to the normal metadata fields. A byte-identical capture reports the existing screenshot ID and adds nothing. Version 1 catalogs are refused with a message to run `migrate`.
+**Collect from URLs** accepts any number of `http://` or `https://` addresses, one per line. It works through them three at a time: each address gets its own background tab, which is captured (viewport or full page) and closed before the next in that batch starts, so only three tabs are ever open and the computer is not flooded. A progress bar and a `processed / total` count track the run. Existing tabs are never reused, navigated, or closed, and each capture records the entered URL plus the final loaded URL and page title when the page permits inspection. The popup shows per-URL results and a **Stop** control; keep the popup open while a collection runs, because closing it aborts the loop and asks the browser to close any tabs the collection opened. A page that does not finish loading times out after 30 seconds and the remaining addresses continue.
+
+Captures are saved as managed `screens/<sha256>.png` files. A new capture records the source URL and UTC capture time in the catalog's provenance row, plus a note with the page title and the captured pixel size (`viewport` or `full page`); the existing title-free columns are reused rather than changing the catalog schema. Your tags and notes go to the normal metadata fields. Page metadata the browser exposes (Open Graph or application site name, `<meta name="description">`, keywords, generator, and the page title) fills only the fields you left blank: app (site name, or the host as a fallback), screen (page title), platform (`Web`), notes (description), and tags (keywords plus generator). Your own tags and notes always win, and metadata text is whitespace-collapsed and length-capped. A byte-identical capture reports the existing screenshot ID and adds nothing. Version 1 catalogs are refused with a message to run `migrate`.
 
 Chrome blocks capture of some pages (`chrome://`, the Web Store, the PDF viewer, and tabs where another debugger is attached); the popup shows the browser's error and saves nothing. Full-page capture uses Chrome's debugging protocol, briefly shows a browser banner, and is limited to 16,000 pixels per side; larger pages must be captured by viewport. Very tall pages can show fixed or sticky elements only once and can omit content that was never scrolled into view, so inspect the saved image before citing it.
 
@@ -97,12 +103,9 @@ Install the optional image decoder separately with `python3 -m pip install "Pill
 
 To reproduce the synthetic search baseline, run `py -3.12 -B -m benchmarks.search_baseline` from the repository root. It checks expected results and reports timings for literal, full-text, and filtered searches using temporary local catalogs.
 
-## Planned components
+## Project status
 
-- Local screenshot catalog and metadata store
-- Expanded search and filtering
-- Further MCP client integrations
-- Skills for reference discovery and pattern analysis
+Version 0.1.0 is an alpha release. The catalog, CLI, search, local gallery, browser capture, backup/restore, MCP server, skills, and desktop shell are implemented. Known limitations are listed in [docs/release-v0.1.md](docs/release-v0.1.md); remaining work is tracked in [PLAN.md](PLAN.md); the on-disk formats are documented in [docs/data-format.md](docs/data-format.md).
 
 ## Optional local MCP server
 
@@ -141,7 +144,7 @@ mcp_servers:
       PYTHONPATH: 'C:/REPLACE/screenatlas-checkout'
 ```
 
-The server rejects symlink or reparse-point components and verifies the opened catalog's identity before reading a fresh in-memory snapshot for each request. It supports app-created v1 and v2 catalogs in rollback-journal mode, with completed edits between requests. WAL-mode catalogs and any journal, WAL, or shared-memory sidecar are rejected; close other programs and resolve the catalog's journal state before starting or querying. Python 3.11 or later with SQLite deserialization support is required. Snapshot memory use grows with catalog size. Detected concurrent modification is rejected, but arbitrary in-place filesystem mutation cannot be ruled out: keep the library stable while a request runs. Restart the server after deliberately replacing the library or catalog.
+The server resolves links above the selected library folder (macOS routes temporary paths through `/var`), rejects a link or reparse point at the selected folder itself or at the catalog, and verifies the opened catalog's identity before reading a fresh in-memory snapshot for each request. It supports app-created v1 and v2 catalogs in rollback-journal mode, with completed edits between requests. WAL-mode catalogs and any journal, WAL, or shared-memory sidecar are rejected; close other programs and resolve the catalog's journal state before starting or querying. Python 3.11 or later with SQLite deserialization support is required. Snapshot memory use grows with catalog size. Detected concurrent modification is rejected, but arbitrary in-place filesystem mutation cannot be ruled out: keep the library stable while a request runs. Restart the server after deliberately replacing the library or catalog.
 
 ## Desktop app (Tauri + React)
 
@@ -150,6 +153,8 @@ An optional thin desktop shell lives in `desktop/` (Tauri v2 + React + TypeScrip
 - Native folder pickers for opening or initializing a local library (including external drives) and importing PNG folders.
 - Search, FTS5 expression mode, facet filters, metadata editing, and side-by-side comparison.
 - A built-in **Capture URL** window (`Open URL`, `Capture Viewport`, and `Capture Full Page` via WebView2 on Windows) that saves directly to the active library and auto-refreshes the gallery while the capture bridge is active. Use `browser-extension/` if you prefer capturing tabs already open in Chrome/Edge.
+- A **Batch capture** panel that hands any number of URLs to the browser extension through the capture bridge, with tags and notes applied to every capture; the extension captures three pages at a time, reports progress, and resumes where a closed popup stopped. Turn on the capture bridge, send the list, then click **Capture queue** in the extension popup. The bridge stops when the app exits. If `127.0.0.1:8766` is already taken by another program or an older bridge, the app picks a free loopback port and shows it next to the bridge state; enter that port in the extension popup's Bridge field.
+- **Remove Duplicates** in the top bar deletes newer screenshots that share one source URL (the oldest is kept) after confirmation; the grid updates instantly and cleanup finishes in the background without reloading the other thumbnails. The selected screenshot's **Delete** button removes the catalog entry and its managed PNG file. Neither can be undone.
 
 ```sh
 cd desktop
@@ -162,6 +167,10 @@ Milestones and acceptance criteria are tracked in `PLAN.md`.
 ## Security review
 
 The Milestone 7 privacy and security review records the reviewed surfaces, fixed findings, accepted risks, and the dependency audit in [docs/security-review.md](docs/security-review.md).
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, the checks to run, documentation rules, and the release process. Use the issue templates for bug reports and feature requests, and report security problems privately.
 
 ## License
 
