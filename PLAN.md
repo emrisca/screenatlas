@@ -24,9 +24,10 @@ A local-first design-reference library for your own screenshots and metadata, ex
 3. **Ingestion** — import images from a folder; capture dimensions, file type, hash, and optional user-entered app/platform/screen/flow/tags/notes/source URL. Never infer sensitive metadata without user review.
 4. **Search** — first ship SQLite full-text search plus filters and deterministic ranking. Add optional local visual embeddings later behind a pluggable interface.
 5. **Local interface** — local-only browser UI for a searchable screenshot gallery, detail/edit view, import, and collection browsing. Serve on loopback only by default; make no cloud account or upload required.
-6. **MCP server** — Python server using stdio transport, with tools such as `search_screens`, `get_screen`, `list_apps`, `list_flows`, and `compare_screens`. Return metadata and paths resolved within the selected library root; do not copy or expose image bytes unnecessarily.
-7. **Agent skills** — portable skill instructions for searching, inspecting, citing selected references, and synthesizing patterns without claiming a screenshot proves more than it shows.
-8. **Hermes integration** — document the local MCP config; do not modify a user's Hermes configuration automatically.
+6. **Browser capture** — user-initiated capture of a page from a browser session the user has already signed into, via an explicit local browser integration. Capture the rendered viewport or full page and save it into the selected library with URL, title, timestamp, and optional notes. Do not collect passwords, cookies, tokens, or browser storage; do not bypass site access controls. Make the scope visible and require the user to trigger each capture.
+7. **MCP server** — Python server using stdio transport, with tools such as `search_screens`, `get_screen`, `list_apps`, `list_flows`, and `compare_screens`. Return metadata and paths resolved within the selected library root; do not copy or expose image bytes unnecessarily.
+8. **Agent skills** — portable skill instructions for searching, inspecting, citing selected references, and synthesizing patterns without claiming a screenshot proves more than it shows.
+9. **Hermes integration** — document the local MCP config; do not modify a user's Hermes configuration automatically.
 
 ## Milestones
 
@@ -70,7 +71,14 @@ A local-first design-reference library for your own screenshots and metadata, ex
 - [ ] Bind the UI to loopback by default; document any future LAN sharing as an explicit opt-in with security warnings.
 - [ ] Add backup/export and restore checks.
 
-### 6. Release readiness
+### 6. Browser capture
+- [ ] Design an explicit opt-in integration with the user's existing browser; prefer a small extension or other user-controlled bridge over reading browser profile files.
+- [ ] Let the user capture the current tab's viewport or full page and save the rendered screenshot to the configured library.
+- [ ] Save capture provenance (URL, title, time, viewport dimensions) and let the user add tags/notes.
+- [ ] Do not read/export cookies, credentials, tokens, or browser storage; do not navigate around access controls.
+- [ ] Handle unsupported pages, blocked captures, and browser disconnects with clear errors; never claim a partial capture is complete.
+
+### 7. Release readiness
 - [ ] Add privacy/security review, dependency audit, and cross-platform CI.
 - [ ] Publish a v0.1 release with limitations, data format, and migration policy.
 
